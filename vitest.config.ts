@@ -17,7 +17,7 @@ export default defineConfig({
         exclude: [
             '**/node_modules/**',
             '**/dist/**',
-            // electron-builder unpacks a whole Chromium tree in here.
+            // Old local desktop builds.
             'release/**',
             '.wrangler/**',
             '.playwright-mcp/**',

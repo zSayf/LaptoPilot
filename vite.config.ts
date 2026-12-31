@@ -8,12 +8,7 @@ export default defineConfig(({ mode }) => {
     const env = loadEnv(mode, '.', '');
     
     return {
-      // Relative, not absolute. The same dist/ is published two ways: Cloudflare
-      // Pages serves it from a subpath (https://<project>.pages.dev/<something>/)
-      // and Electron loads it with loadFile() over file://. Only a relative base
-      // resolves correctly in both, and every emitted reference - <script src>,
-      // <link rel=modulepreload>, CSS url(), and crucially the relative URL
-      // inside each dynamic import() - is derived from this value.
+      // Relative, so the build works from the domain root or any subpath.
       base: './',
       server: {
         // 3005, not 3000: another local project (D:\Awni Finance) already binds
@@ -21,8 +16,7 @@ export default defineConfig(({ mode }) => {
         // this server unreachable at localhost:3000. Override with PORT=... if
         // 3005 is taken.
         port: Number(process.env.PORT) || 3005,
-        // Bind loopback only. 0.0.0.0 exposes the dev server (and, via the
-        // Electron dev flow, the app) to the whole LAN.
+        // Bind loopback only. 0.0.0.0 exposes the dev server to the whole LAN.
         host: '127.0.0.1',
       },
       plugins: [react(), tailwindcss(), productSearchPlugin()],

@@ -1,5 +1,7 @@
 # LaptoPilot v1.0.0 - Comprehensive Documentation
 
+> **Historical.** LaptoPilot is now web-only: https://laptopilot.pages.dev. The Electron app, its build scripts and the desktop sections below no longer apply.
+
 ## Table of Contents
 1. [Overview](#overview)
 2. [Key Features](#key-features)

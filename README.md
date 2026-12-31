@@ -8,7 +8,6 @@
 [![React](https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=white)](https://reactjs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Vite](https://img.shields.io/badge/Vite-6-646CFF?style=flat-square&logo=vite&logoColor=white)](https://vite.dev/)
-[![Electron](https://img.shields.io/badge/Electron-38-47848F?style=flat-square&logo=electron&logoColor=white)](https://www.electronjs.org/)
 
 **AI-powered laptop recommendation assistant with Google Gemini**
 
@@ -37,7 +36,7 @@ This application was initially built using **Google AI Studio Apps Builder** whi
 - **🎨 Modern Professional UI**: React 19 + Tailwind CSS v4 interface with responsive design
 - **🔒 Bring Your Own Key**: Your key stays in your browser's `localStorage` and is sent only to Google — but it is stored **in plaintext**, readable by any script on the origin (see [Known Limitations](#-known-limitations))
 - **⚡ Resilient**: Automatic fallback with bounded waiting, cancellation and per-key model cooldowns when a model is unavailable
-- **💻 Cross-Platform**: The web app runs everywhere; the Electron desktop build is configured for **Windows**
+- **💻 Nothing to install**: Runs in any modern browser at [laptopilot.pages.dev](https://laptopilot.pages.dev)
 
 ---
 ## 📸 Screenshots
@@ -92,11 +91,6 @@ npm run dev
 npm test
 ```
 
-#### **Method 3: Pre-built Windows Executable**
-- Download an executable from the [Releases](https://github.com/zSayf/laptopilot/releases) page
-- Run it to start the desktop app — no Node.js installation required
-- ⚠️ These binaries are **unsigned** and are not configured for auto-update (see [Known Limitations](#-known-limitations))
-
 ### 🎮 First Run Guide
 
 1. **🚀 Start the application**
@@ -145,8 +139,6 @@ npm test
 | **Styling** | Tailwind CSS | Responsive design system | `^4.3.3` (via `@tailwindcss/vite`) |
 | **Build Tool** | Vite | Fast development and building | `^6.2.0` |
 | **Testing** | Vitest | Unit tests (`npm test`) | `^5.0.3` |
-| **Desktop App** | Electron | Cross-platform desktop shell | `^38.2.0` |
-| **Desktop Packaging** | electron-builder | NSIS + portable Windows builds | `^26.0.12` |
 | **Hosting** | Cloudflare Pages | Frontend and a public catalogue Function | `wrangler ^4.145.0` |
 | **State Management** | React Hooks | Application state management | Built-in |
 | **Package Manager** | npm | Dependency management | 11.x recommended |
@@ -180,7 +172,7 @@ LaptoPilot does not hard-code a single model. Model selection lives in `services
 - Alfrensia and Geeks use public WooCommerce HTML: only simple, in-stock products with matching canonical identity, EGP structured offers, visible price/stock and an enabled product purchase control can pass. Multi-variant ranges remain excluded until a specific configuration can be verified. El Nour's public HTML requires matching structured stock/price, its visible product price (including comma-decimal formatting), and an enabled product control. Desktop/AIO computers and laptop accessories are excluded even when miscategorized by a store. No cart or purchase action is performed.
 - Dream's missing Shopify type is accepted only with its explicit laptop-collection tag, checked again on the fresh variant response. Hankerz uses the same simple-product checks, reading its nested unit-price evidence and requiring consistent EGP amounts. CompuScience requires matching canonical identity, structured and visible cash prices, positive stock, new condition, no backorders and an enabled purchase control. Only its observed cash payment selector is accepted; additional hardware selectors or installment selections are excluded. HTML routes request HTML explicitly to avoid empty responses from stores that negotiate JSON differently.
 - Images come only from the verified product gallery, preferring the selected variant and usable product views. Explicit brand/model conflicts, other-variant photos, placeholders and tiny images are excluded. Cards preserve the full image with `object-fit: contain`, try up to three product-owned images on failure, and show an honest unavailable state if none work. No additional model calls or generic image searches are used.
-- Vite dev/preview and Cloudflare Pages Functions serve the catalogue endpoint. Other countries, static-only hosting and Electron file URLs retain the Gemini grounded-search route. If the Egyptian catalogue endpoint cannot verify results, the app offers a retry instead of replacing them with unverified grounded offers. No Gemini key or full transcript is sent to the catalogue endpoint.
+- Vite dev/preview and Cloudflare Pages Functions serve the catalogue endpoint. Other countries and static-only hosting retain the Gemini grounded-search route. If the Egyptian catalogue endpoint cannot verify results, the app offers a retry instead of replacing them with unverified grounded offers. No Gemini key or full transcript is sent to the catalogue endpoint.
 - The Gemini search route is one grounded structured request, including optional best-feature text and any product image already present in the evidence. No separate image searches or feature-analysis calls are made. Model response quota and Google Search grounding availability are different capabilities; a key that can chat may not have grounding allowance.
 - If a model rejects search combined with structured output, the app immediately switches to grounded prose plus extraction. That incompatibility is remembered for the session. Extraction receives the retrieved references alongside the text.
 - Search/extraction tries the compatible model chain within a shared 60-second pipeline deadline, with at most 25 seconds per attempt. It starts with the chat's successful backup; prose and extraction retain the model that just worked. Authentication failures and cancellation stop immediately; transient failures are paced between models.
@@ -207,7 +199,7 @@ npm run deploy:cloudflare:preview     # preview branch
 - Config: `wrangler.jsonc` (project `laptopilot`, output dir `dist`)
 - **Live at https://laptopilot.pages.dev**
 - `public/_headers` ships a strict **Content-Security-Policy** (`script-src 'self'`, `connect-src` limited to `https://generativelanguage.googleapis.com`, `frame-ancestors 'none'`) alongside `X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options` and a `Permissions-Policy` that disables geolocation, microphone and camera
-- ⚠️ The CSP only applies on Cloudflare Pages. Neither `electron/main.cjs` nor `vite dev` ships one.
+- `index.html` repeats the CSP in a `<meta>` tag, so it also applies on other static hosts
 
 ---
 
@@ -226,10 +218,6 @@ Coverage includes model filtering and selection, catalogue validation, request c
 - **The key lives in the browser, in plaintext.** `localStorage.geminiApiKey` is readable by any script running on the origin, and by anyone with access to the browser profile. The CSP on `laptopilot.pages.dev` reduces the blast radius, but this is *not* hardened storage — do not use a key you would not paste into a page yourself. The catalogue server receives no Gemini key.
 - **API quotas depend on the model and account.** The Egyptian catalogue path and its refresh button use no Gemini generation requests. The Gemini search route uses one grounded structured request, or prose search plus extraction when combined output is unsupported. Its results are cached for three minutes; the Egyptian path always rechecks stock. Conversation turns and model retries consume additional quota. Grounding alone does not guarantee a working product URL or stock status.
 
-- **`release/` binaries are unsigned.** There is no signing certificate and no signing configuration, so Windows SmartScreen will warn (macOS Gatekeeper would block them outright). There is also **no `electron-updater` dependency and no auto-update implementation** — new versions must be downloaded manually.
-- **Desktop packaging is configured for Windows only** (`nsis` + `portable` in the `electron-builder` config). The web app is cross-platform; no macOS or Linux desktop artifacts are produced.
-- **`npm run release` builds the desktop app and prints release instructions.** Its helper does not publish a GitHub release automatically.
-- **The Electron build is not in parity with the web build.** The entry point is `electron/main.cjs` (sandbox on, external links forced to the OS browser, in-app navigation blocked). It picks up the same CSP as the web build via a `<meta http-equiv>` tag in `index.html`, since Cloudflare's `public/_headers` only applies at the edge.
 - **No server-side hardening, rate limiting or auth** — any static host serves the same unprotected bundle.
 
 ---
