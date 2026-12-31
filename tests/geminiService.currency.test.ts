@@ -1,3 +1,4 @@
+import { clearRequestCaches } from '../services/geminiService';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Laptop, RecommendationArgs } from '../types';
 import { getLaptopRecommendations } from '../services/geminiService';
@@ -99,7 +100,7 @@ function stubExtraction(payloads: unknown[]): void {
 }
 
 async function recommendationsFor(currencies: unknown[], requested = 'USD'): Promise<Laptop[]> {
-    stubExtraction([currencies.map((currency) => laptop({ currency }))]);
+    stubExtraction([currencies.map((currency, index) => laptop({ currency, modelName: index ? `Contoso Pro 14-${index}` : 'Contoso Pro 14' }))]);
     const { laptops } = await getLaptopRecommendations(args(requested), NOT_A_REAL_KEY);
     return laptops;
 }
@@ -128,6 +129,7 @@ const INVALID: Array<[string, unknown]> = [
 ];
 
 beforeEach(() => {
+    clearRequestCaches();
     sdk.generateContent = () =>
         Promise.reject(new Error('UNCONFIGURED: the test did not stub generateContent'));
 });
@@ -207,4 +209,20 @@ describe('an unusable currency from the model is replaced with the requested one
             ).not.toThrow();
         }
     });
+});
+describe('bestFeature from the extraction step', () => {
+    it('keeps a real sentence so the separate analysis call can be skipped', async () => {
+        stubExtraction([[laptop({ bestFeature: '  Brightest screen here.  ' })]]);
+        const { laptops } = await getLaptopRecommendations(args('USD'), NOT_A_REAL_KEY);
+        expect(laptops[0].bestFeature).toBe('Brightest screen here.');
+    });
+
+    it.each([['empty', ''], ['blank', '   '], ['a number', 7], ['an object', { x: 1 }], ['missing', undefined]])(
+        'drops %s so the UI never renders a non-string',
+        async (_label, value) => {
+            stubExtraction([[laptop({ bestFeature: value })]]);
+            const { laptops } = await getLaptopRecommendations(args('USD'), NOT_A_REAL_KEY);
+            expect(laptops[0].bestFeature).toBeUndefined();
+        },
+    );
 });

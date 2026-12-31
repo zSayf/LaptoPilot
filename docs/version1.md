@@ -1,5 +1,7 @@
 # LaptoPilot v1.0.0 - Comprehensive Documentation
 
+> **Historical.** LaptoPilot is now web-only: https://laptopilot.pages.dev. The Electron app, its build scripts and the desktop sections below no longer apply.
+
 ## Table of Contents
 1. [Overview](#overview)
 2. [Key Features](#key-features)
@@ -35,7 +37,7 @@ LaptoPilot operates entirely client-side, ensuring user privacy by storing API k
 - Uses Google Gemini, defaulting to `gemini-3.8-flash` (a 1M-context Flash model) for chat, search, extraction and feature analysis
 - **User-selectable model**, populated from the API key's own `models.list` catalogue
 - Multi-phase conversation flow to gather comprehensive user requirements
-- Function calls are a **text protocol**, not SDK function calling: the model emits `<call:findLaptopRecommendations ... />` and the app parses it with a regex (`App.tsx:492`). The chat sessions are created with `tools: []` (`App.tsx:509`)
+- Real Gemini **function calling**: chat sessions declare `findLaptopRecommendations` (`services/chatSession.ts`) and the app reads `response.functionCalls` (`services/functionCall.ts`). The legacy `<call:findLaptopRecommendations ... />` text markup is still understood as a fallback
 - Structured prompt engineering for consistent and relevant responses
 - Context-aware responses that adapt to user preferences and requirements
 
@@ -317,9 +319,10 @@ LaptoPilot integrates with Google's Gemini API using the following approach:
    - Fallbacks: `gemini-3.7-flash`, then `gemini-3.1-flash-lite`
    - In practice the chain is rebuilt from the key's own `models.list` catalogue, capped at 4, and never padded with ids the key cannot reach
 
-2. **Function Calls (text protocol)**:
-   - The model is told to emit `<call:findLaptopRecommendations country="..." budget="..." ... />`; the app matches it with a regex and parses `key="value"` pairs
-   - `tools: []` on the chat sessions — this is **not** SDK function calling
+2. **Function Calls**:
+   - Chat sessions are created with `tools: [{ functionDeclarations: [findLaptopRecommendationsTool] }]`, and the app reads `response.functionCalls`; every argument is validated and falls back to the welcome-screen values
+   - The older `<call:findLaptopRecommendations ... />` text protocol is still parsed as a fallback
+   - No `functionResponse` is sent back (it would cost a request per search). On success the session is replaced by the results-context chat; on failure the unanswered call is dropped from history (`withoutUnansweredCall`) so the user can retry
    - Budget and currency fall back to the welcome-screen values, so a formatted budget like "3,000 USD" can no longer resolve to 0
    - Error handling for quota limits and API issues
 
@@ -914,7 +917,7 @@ laptopilot/
 ## Known Limitations
 
 - **The key lives in the browser, in plaintext.** `localStorage.geminiApiKey` is readable by any script on the origin and by anyone with access to the browser profile. The Cloudflare CSP reduces the blast radius, but there is no vault, no proxy and no server. A future reader must not treat this as hardened.
-- **Free-tier keys are capped at 250 requests/day** per project per model, and the app is not shy about spending them: one search costs a grounded search, a structured extraction, a feature-analysis call and up to 3 image lookups. The per-minute and per-day 429s are indistinguishable, which is a documented limit of the `isQuotaExhausted` heuristic.
+- **Free-tier keys are capped at 250 requests/day** per project per model, and every request counts: one search is normally a single grounded request that returns structured JSON (with each laptop's best feature) plus up to 3 image lookups. Models that can't combine Google Search with structured output fall back to a separate search and extraction, and a separate feature-analysis call runs only if the extraction left a best feature blank. The per-minute and per-day 429s are indistinguishable, which is a documented limit of the `isQuotaExhausted` heuristic.
 - **`release/` binaries are unsigned** and there is no auto-update path, so every new version is a manual download.
 - **Desktop packaging is Windows-only**; macOS and Linux are supported through the web app alone.
 - **`npm run release` is broken** and never published anything automatically.

@@ -111,12 +111,12 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
             {current && (
                 <p className="text-xs text-slate-400">
                     {isEgypt
-                        ? `يُستخدم هذا النموذج للمحادثة والبحث والاستخراج، مع تحويل تلقائي إلى ${models.length > 1 ? 'نماذج بديلة' : 'لا يوجد بديل'} عند تجاوز الحصة.`
+                        ? `يُستخدم هذا النموذج أولًا للمحادثة والبحث، ${models.length > 1 ? 'وباقي النماذج المتاحة بدائل تلقائية مع الاحتفاظ بسياق المحادثة.' : 'ولا توجد نماذج بديلة متاحة حاليًا.'}`
                         : `Used for chat, live search and extraction${
                             current.inputTokenLimit
                               ? ` · ${current.inputTokenLimit.toLocaleString()} token context`
                               : ''
-                          }. Falls back automatically if it hits a quota limit.`}
+                          }. Other available models are automatic backups; conversation context is preserved.`}
                 </p>
             )}
 

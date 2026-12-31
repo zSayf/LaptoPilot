@@ -1,8 +1,11 @@
 
 import React, { useState } from 'react';
+import { formatLaptopPrice } from '../services/laptopPresentation';
+import StockStatus from './StockStatus';
+import ProductImage from './ProductImage';
 import type { Laptop } from '../types';
 import { safeHttpUrl, displayHost } from '../services/urlSafety';
-import { HeartIcon, ExternalLinkIcon, CpuIcon, GpuIcon, RamIcon, StorageIcon, DisplayIcon, PhotoIcon, StarIcon, OsIcon, WebcamIcon, KeyboardIcon, PortsIcon, ClipboardIcon, CheckIcon } from './icons';
+import { HeartIcon, ExternalLinkIcon, CpuIcon, GpuIcon, RamIcon, StorageIcon, DisplayIcon, StarIcon, OsIcon, WebcamIcon, KeyboardIcon, PortsIcon, ClipboardIcon, CheckIcon } from './icons';
 
 interface LaptopCardProps {
   laptop: Laptop;
@@ -19,10 +22,9 @@ const SpecItem: React.FC<{ icon: React.ReactNode, label: string }> = ({ icon, la
 );
 
 const LaptopCard: React.FC<LaptopCardProps> = ({ laptop, isFavorite, onToggleFavorite, isEgypt }) => {
-  const [imageError, setImageError] = useState(false);
-  const [imageLoading, setImageLoading] = useState(!!laptop.imageUrl);
   const [isCopied, setIsCopied] = useState(false);
   const [isAnimatingFavorite, setIsAnimatingFavorite] = useState(false);
+
 
   const handleToggleFavorite = () => {
     setIsAnimatingFavorite(true);
@@ -59,6 +61,7 @@ const LaptopCard: React.FC<LaptopCardProps> = ({ laptop, isFavorite, onToggleFav
         .map(([key, value]) => `${specLabels[key] || key}: ${value}`)
         .join('\n');
 
+    if (!navigator.clipboard) return;
     navigator.clipboard
         .writeText(`${laptop.modelName}\n\n--- Specs ---\n${specsText}`)
         .then(() => {
@@ -70,19 +73,7 @@ const LaptopCard: React.FC<LaptopCardProps> = ({ laptop, isFavorite, onToggleFav
         });
   };
 
-  // Intl.NumberFormat throws RangeError on anything that isn't a 3-letter code,
-  // which would unmount the whole tree during render. The service normalises
-  // this, but a card must never be able to take down the app on its own.
-  let priceLabel: string;
-  try {
-    priceLabel = new Intl.NumberFormat(isEgypt ? 'ar-EG' : 'en-US', {
-      style: 'currency',
-      currency: /^[A-Za-z]{3}$/.test(laptop.currency ?? '') ? laptop.currency : 'USD',
-      maximumFractionDigits: 0,
-    }).format(laptop.price ?? 0);
-  } catch {
-    priceLabel = String(laptop.price ?? '');
-  }
+  const priceLabel = formatLaptopPrice(laptop, isEgypt);
 
   // Scheme-allowlisted: retailerUrl comes from web-grounded model output.
   const safeRetailerUrl = safeHttpUrl(laptop.retailerUrl);
@@ -90,23 +81,7 @@ const LaptopCard: React.FC<LaptopCardProps> = ({ laptop, isFavorite, onToggleFav
 
   return (
     <div className="bg-slate-800 rounded-lg shadow-lg overflow-hidden flex flex-col h-full transform hover:scale-[1.02] transition-transform duration-300 border border-slate-700">
-      <div className="w-full h-48 bg-slate-700 flex items-center justify-center relative">
-        {imageLoading && <div className="absolute inset-0 animate-skeleton"></div>}
-        {laptop.imageUrl && !imageError ? (
-            <img
-                src={laptop.imageUrl}
-                alt={laptop.modelName}
-                className={`w-full h-full object-cover transition-opacity duration-500 ${imageLoading ? 'opacity-0' : 'opacity-100'}`}
-                onLoad={() => setImageLoading(false)}
-                onError={() => { setImageError(true); setImageLoading(false); }}
-            />
-        ) : (
-            <div className="flex flex-col items-center justify-center text-slate-500">
-                <PhotoIcon className="w-16 h-16" />
-                <p className="mt-2 text-sm">{isEgypt ? 'الصورة غير متاحة' : 'Image not available'}</p>
-            </div>
-        )}
-      </div>
+      <ProductImage laptop={laptop} isEgypt={isEgypt} />
       <div className="p-5 flex flex-col flex-grow">
         <div className="flex justify-between items-start">
           <h3 className="text-xl font-bold text-white mb-2 flex-1">{laptop.modelName}</h3>
@@ -142,6 +117,7 @@ const LaptopCard: React.FC<LaptopCardProps> = ({ laptop, isFavorite, onToggleFav
           </button>
         </div>
         <p className="text-2xl font-semibold text-cyan-400 mb-4">{priceLabel}</p>
+        <StockStatus laptop={laptop} isEgypt={isEgypt} />
 
         {laptop.bestFeature && (
             <div className="mb-4 bg-cyan-900/50 border border-cyan-800 p-3 rounded-lg flex items-center gap-3">
@@ -166,6 +142,15 @@ const LaptopCard: React.FC<LaptopCardProps> = ({ laptop, isFavorite, onToggleFav
           <div className="bg-slate-700/50 p-4 rounded-md mb-4">
               <p className="text-slate-300 text-sm italic">"{laptop.justification}"</p>
           </div>
+          {!!laptop.sourceUrls?.length && (
+            <div className="mb-3 text-xs flex flex-wrap gap-2" aria-label={isEgypt ? 'مصادر الترشيح' : 'Recommendation sources'}>
+              {laptop.sourceUrls.map((url, index) => safeHttpUrl(url) && (
+                <a key={url} href={url} target="_blank" rel="noopener noreferrer nofollow" className="text-cyan-400 underline break-all">
+                  {isEgypt ? `المصدر ${index + 1}` : `Source ${index + 1}`}
+                </a>
+              ))}
+            </div>
+          )}
           {safeRetailerUrl ? (
             <a
               href={safeRetailerUrl}
