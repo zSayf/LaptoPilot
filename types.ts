@@ -1,6 +1,8 @@
-import type { Chat } from '@google/genai';
+import type { Chat as SdkChat } from '@google/genai';
 
-export type { Chat };
+export type Chat = Pick<SdkChat, 'sendMessage' | 'getHistory'> & {
+  getActiveModel(): string;
+};
 
 export interface ChatMessage {
   role: 'user' | 'model';
@@ -32,7 +34,11 @@ export interface Laptop {
   specs: LaptopSpec;
   justification: string;
   imageUrl?: string;
+  imageUrls?: string[];
   bestFeature?: string;
+  sourceUrls?: string[];
+  availability?: 'in_stock';
+  availabilityCheckedAt?: string;
 }
 
 export type AppState = 'welcome' | 'chatting' | 'loading' | 'results' | 'apiKeySetup' | 'modelSelect';

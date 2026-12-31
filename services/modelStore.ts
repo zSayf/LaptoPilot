@@ -8,8 +8,8 @@ import type { CompatibleModel, ModelTier } from '../types';
  *
  * Selection + chain contract:
  *
- * - `selectedModel` is the user's explicit pick. It is always chain slot 0 and
- *   is what the chat surface talks to.
+ * - `selectedModel` is the user's explicit preference and always chain slot 0.
+ *   A chat may keep using a successful backup without overwriting that choice.
  * - `chain` is the ordered list of ids a request should try, selected model
  *   first. Callers walk it in order and move on only when a call fails, so a
  *   short chain is cheap but a padded chain is *actively harmful*: an id the key
@@ -18,7 +18,7 @@ import type { CompatibleModel, ModelTier } from '../types';
  *   (see `setSelectedModel`). The hard-coded `MODEL_CHAIN` literals are a
  *   fallback for the one case where we have no catalogue at all - they are never
  *   used to pad a chain we do have data for.
- * - The chain is never empty, and is always capped at `MAX_CHAIN_LENGTH`.
+ * - The chain contains every compatible catalogue model once; callers bound attempts.
  * - `getModelChain()` hands back a defensive copy; callers treat it as read-only
  *   and must not mutate the array they get back.
  */
@@ -40,43 +40,37 @@ export const GEMINI_MODELS = {
 /** Ordered list of models to try, most capable first. */
 export const MODEL_CHAIN: string[] = [GEMINI_MODELS.primary, ...GEMINI_MODELS.fallbacks];
 
-/** Hard cap on fallbacks so a wide model list can't stall a request. */
-const MAX_CHAIN_LENGTH = 4;
-
-const TIER_RANK: Record<ModelTier, number> = {
-    pro: 0,
-    flash: 1,
-    'flash-lite': 2,
-    standard: 3,
-};
-
 let selectedModel: string = GEMINI_MODELS.primary;
 let chain: string[] = [...MODEL_CHAIN];
 
-/**
- * Order candidate fallbacks: same tier first, then progressively cheaper tiers,
- * newest version first within each. Already-tried ids are excluded.
- *
- * Note this deliberately never escalates to a *more* expensive tier than the
- * selected one. A fallback exists because the current model failed; reaching for
- * a pricier model would spend more quota for the same problem.
+/** Interleave tiers so a large Pro/Flash catalogue cannot crowd out Flash Lite.
+ * Explicit selection stays first; every other catalogue model is a backup.
  */
-function orderCandidates(
-    candidates: CompatibleModel[],
-    exclude: Set<string>
-): string[] {
-    const selectedRank = TIER_RANK[classify(selectedModel)];
-
-    return candidates
-        .filter((m) => !exclude.has(m.id))
-        .filter((m) => TIER_RANK[m.tier] >= selectedRank)
-        .slice()
-        .sort(
-            (a, b) =>
-                TIER_RANK[a.tier] - TIER_RANK[b.tier] ||
-                b.version - a.version
-        )
-        .map((m) => m.id);
+function orderCandidates(candidates: CompatibleModel[], selected: string): string[] {
+    const selectedTier = candidates.find(model => model.id === selected)?.tier ?? classify(selected);
+    const tierOrder: Record<ModelTier, ModelTier[]> = {
+        pro: ['flash', 'flash-lite', 'pro', 'standard'],
+        flash: ['flash-lite', 'pro', 'flash', 'standard'],
+        'flash-lite': ['flash', 'pro', 'flash-lite', 'standard'],
+        standard: ['flash', 'flash-lite', 'pro', 'standard'],
+    };
+    const seen = new Set([selected]);
+    const unique = candidates.filter(model => {
+        if (seen.has(model.id)) return false;
+        seen.add(model.id);
+        return true;
+    });
+    const groups = tierOrder[selectedTier].map(tier => unique
+        .filter(model => model.tier === tier)
+        .sort((a, b) => b.version - a.version || a.id.localeCompare(b.id)));
+    const ordered: string[] = [];
+    while (groups.some(group => group.length)) {
+        for (const group of groups) {
+            const next = group.shift();
+            if (next) ordered.push(next.id);
+        }
+    }
+    return ordered;
 }
 
 function classify(id: string): ModelTier {
@@ -106,19 +100,11 @@ export function setSelectedModel(
 ): void {
     selectedModel = id;
 
-    const used = new Set<string>([id]);
-    const next: string[] = [id, ...orderCandidates(available, used)];
-
-    // Only pad when we have no catalogue to trust. See above.
-    if (available.length === 0) {
-        for (const fallback of MODEL_CHAIN) {
-            if (next.length >= MAX_CHAIN_LENGTH) break;
-            if (!next.includes(fallback)) next.push(fallback);
-        }
-    }
-
-    // Never empty: `id` is always the head, whatever the catalogue looked like.
-    chain = next.slice(0, MAX_CHAIN_LENGTH);
+    const candidates = available.length ? available : MODEL_CHAIN.map(modelId => ({
+        id: modelId, displayName: modelId, tier: classify(modelId),
+        version: Number(modelId.match(/\d+\.\d+/)?.[0] ?? 0),
+    }));
+    chain = [id, ...orderCandidates(candidates, id)];
 
     try {
         localStorage.setItem(STORAGE_KEY, id);
@@ -127,7 +113,7 @@ export function setSelectedModel(
     }
 }
 
-/** The model currently in use. */
+/** The explicit user preference, which may differ from a chat's active backup. */
 export function getSelectedModel(): string {
     return selectedModel;
 }
@@ -160,10 +146,7 @@ export function hydrateModelSelection(): void {
             // No catalogue is available yet at startup; seed the chain from the
             // known-good defaults so the pick is first and actually gets used.
             // loadModels() rebuilds it properly once models.list resolves.
-            chain = [saved, ...MODEL_CHAIN.filter((m) => m !== saved)].slice(
-                0,
-                MAX_CHAIN_LENGTH
-            );
+            setSelectedModel(saved);
         }
     } catch {
         // Ignore storage failures and keep the default model.

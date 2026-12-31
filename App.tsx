@@ -1,60 +1,31 @@
 import React, { useState, useCallback, useRef, useEffect } from 'react';
-import type { Chat, ChatMessage, Laptop, AppState, GroundingSource, RecommendationArgs, Country, CompatibleModel } from './types';
-import { getLaptopRecommendations, generateLaptopImage, analyzeBestFeatures, validateApiKey, getAiInstance, listCompatibleModels, getDefaultCompatibleModels, resetQuotaExhaustedFlag } from './services/geminiService';
+import type { Chat, ChatMessage, Laptop, AppState, GroundingSource, CompatibleModel, RecommendationArgs } from './types';
+import { clearRequestCaches, getLaptopRecommendations, validateApiKey, listCompatibleModels, getDefaultCompatibleModels } from './services/geminiService';
 import { getSelectedModel, setSelectedModel, hydrateModelSelection } from './services/modelStore';
+import { extractRecommendationCall, type ModelReply, type ParsedCall } from './services/functionCall';
+import { CHAT_TOOLS, createChat, historyAfterFailedSearch, portableChatHistory, withoutUnansweredCall } from './services/chatSession';
+import { describeChatError, describeSearchFailure } from './services/errorMessages';
+import { observeModelActivity, type ModelActivity } from './services/modelActivity';
+import { laptopIdentity } from './services/laptopPresentation';
+import { clearSession, parseSession, readSession, saveSession } from './services/sessionStore';
+import { discoveryInstruction, resultsInstruction } from './prompts';
 import Header from './components/Header';
 import ChatInterface from './components/ChatInterface';
 import RecommendationsDisplay from './components/RecommendationsDisplay';
-import ModelSelector from './components/ModelSelector';
+import ErrorNotification from './components/ErrorNotification';
+import ApiKeySetup from './components/ApiKeySetup';
+import WelcomeScreen from './components/WelcomeScreen';
+import ModelSelectScreen from './components/ModelSelectScreen';
 import { COUNTRIES } from './constants';
-import { CountryIcon, MoneyIcon, ErrorIcon, KeyIcon } from './components/icons';
 
 type Direction = 'ltr' | 'rtl';
-
-interface ErrorNotificationProps {
-  message: string | null;
-  onDismiss: () => void;
-  /** When provided, renders a Retry button (ported from origin/main). */
-  onRetry?: () => void;
-}
-
-const ErrorNotification: React.FC<ErrorNotificationProps> = ({ message, onDismiss, onRetry }) => {
-  if (!message) return null;
-
-  return (
-    <div 
-        className="fixed top-24 left-1/2 -translate-x-1/2 w-full max-w-md p-4 bg-red-600 border border-red-700 text-white rounded-lg shadow-2xl z-50 flex items-start justify-between animate-fade-in-down" 
-        role="alert"
-    >
-      <div className="flex items-start">
-        <ErrorIcon className="w-6 h-6 mr-3 mt-0.5 flex-shrink-0" />
-        <p className="text-sm font-medium">{message}</p>
-      </div>
-      <div className="flex items-center space-x-2 flex-shrink-0 ms-4">
-        {onRetry && (
-          <button
-            onClick={onRetry}
-            className="px-3 py-1 text-xs font-bold uppercase rounded-md bg-white/10 hover:bg-white/20 transition-colors"
-            aria-label="Retry"
-          >
-            Retry
-          </button>
-        )}
-        <button onClick={onDismiss} className="-mt-1 -me-1 p-1 rounded-full hover:bg-red-700 transition-colors" aria-label="Dismiss">
-          <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-            <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-          </svg>
-        </button>
-      </div>
-    </div>
-  );
-};
 
 const App: React.FC = () => {
   const [appState, setAppState] = useState<AppState>('apiKeySetup');
   const [apiKey, setApiKey] = useState<string>('');
   const [isApiKeyValid, setIsApiKeyValid] = useState<boolean>(false);
   const [loadingMessage, setLoadingMessage] = useState<string>('');
+  const [modelActivity, setModelActivity] = useState<ModelActivity | null>(null);
   const [country, setCountry] = useState<string>('');
   const [budget, setBudget] = useState<number>(0);
   const [currency, setCurrency] = useState<string>('');
@@ -63,8 +34,15 @@ const App: React.FC = () => {
 
   const [chatHistory, setChatHistory] = useState<ChatMessage[]>([]);
   const [chat, setChat] = useState<Chat | null>(null);
+  // Mirrors `chat` for async code and retry closures, which would otherwise
+  // hold whichever session was current when they were created. The system
+  // instruction is kept alongside so a session can be rebuilt after a failed
+  // search (see withoutUnansweredCall).
+  const chatRef = useRef<Chat | null>(null);
+  const chatInstructionRef = useRef<string>('');
   const [recommendations, setRecommendations] = useState<Laptop[]>([]);
   const [sources, setSources] = useState<GroundingSource[]>([]);
+  const [searchCriteria, setSearchCriteria] = useState<RecommendationArgs>();
   const [favorites, setFavorites] = useState<Laptop[]>([]);
   const [error, setError] = useState<string | null>(null);
 
@@ -73,7 +51,6 @@ const App: React.FC = () => {
   const [modelsLoading, setModelsLoading] = useState<boolean>(false);
   const [modelNotice, setModelNotice] = useState<string | null>(null);
 
-  const userArgs = useRef<RecommendationArgs | null>(null);
   const mainContentRef = useRef<HTMLElement>(null);
   // Remembers which screen the user came from before opening the model picker.
   const returnStateRef = useRef<AppState>('welcome');
@@ -81,13 +58,9 @@ const App: React.FC = () => {
   // banner can offer a Retry button (ported from origin/main).
   const retryAction = useRef<(() => void) | null>(null);
 
-  // ---- Cancellation / staleness bookkeeping -------------------------------
-  // Everything below talks to Gemini over a link that can take tens of seconds
-  // (retry + exponential backoff + fallback-chain walk), and none of the SDK
-  // calls accept an AbortSignal. So in-flight work is made harmless by
-  // generation counters rather than by cancelling promises: a counter is
-  // bumped whenever the user abandons a session, and every async path snapshots
-  // it before its first await and bails out if it has moved on.
+  // Abort transport work when a session is abandoned; generation guards also
+  // reject late replies already queued by the SDK or served from cache.
+  const requestAbortRef = useRef(new AbortController());
 
   // Bumped by "Start Over", "Change API Key" and by every keystroke in the key
   // box. An in-flight search or conversation that resolves against an old value
@@ -110,20 +83,40 @@ const App: React.FC = () => {
   const [resultsChatNonce, setResultsChatNonce] = useState<number>(0);
 
   const isEgypt = country === 'Egypt';
+  const localeRef = useRef(isEgypt);
+  localeRef.current = isEgypt;
+  const modelLoadRef = useRef(0);
+  const messageFlightRef = useRef<symbol | null>(null);
+  const validationFlightRef = useRef<symbol | null>(null);
+
+  useEffect(() => observeModelActivity(activity => {
+    if (requestAbortRef.current.signal.aborted) return;
+    setModelActivity(activity);
+  }), []);
+
+  useEffect(() => {
+    if (requestAbortRef.current.signal.aborted) requestAbortRef.current = new AbortController();
+    return () => { requestAbortRef.current.abort(); };
+  }, []);
 
   // Load API key from localStorage on component mount
   useEffect(() => {
+    // Fast Refresh reruns effects; keep an existing live conversation intact.
+    if (currentApiKeyRef.current && isApiKeyValid) return;
+    const savedSession = readSession();
     hydrateModelSelection();
     setSelected(getSelectedModel());
 
-    const savedApiKey = localStorage.getItem('geminiApiKey');
+    let savedApiKey: string | null = null;
+    try { savedApiKey = localStorage.getItem('geminiApiKey'); } catch { /* Storage may be unavailable. */ }
     if (!savedApiKey) return;
 
     setApiKey(savedApiKey);
     currentApiKeyRef.current = savedApiKey;
+    setLoadingMessage('Checking saved API key...');
 
-    // `validateApiKey` walks the whole fallback chain with retry + backoff and
-    // can run for a long time, so its result needs two guards before it is
+    // The catalogue check can retry temporary failures, so its result needs
+    // two guards before it is
     // allowed to decide the fate of the app:
     //   * `cancelled` covers unmount (and StrictMode's intentional double-invoke).
     //   * the key comparison covers the user typing, or submitting, a different
@@ -131,14 +124,38 @@ const App: React.FC = () => {
     //     for the *old* key would call setIsApiKeyValid(false) and tear down a
     //     session that is now running on a perfectly good new key.
     let cancelled = false;
-    const isStale = () => cancelled || currentApiKeyRef.current !== savedApiKey;
+    const savedGeneration = requestGenerationRef.current;
+    const isStale = () => cancelled || currentApiKeyRef.current !== savedApiKey
+      || savedGeneration !== requestGenerationRef.current;
 
     // Validate the saved API key
     validateApiKey(savedApiKey).then(check => {
         if (isStale()) return;
         if (check.valid) {
           setIsApiKeyValid(true);
-          setAppState('welcome'); // Skip API key setup if key is valid
+          if (savedSession) {
+            const selectedCountry = COUNTRIES.find(item => item.name === savedSession.country);
+            if (selectedCountry) {
+              const egypt = selectedCountry.code === 'EG';
+              const instruction = savedSession.appState === 'results'
+                ? resultsInstruction(savedSession.recommendations, egypt)
+                : discoveryInstruction(savedSession, egypt);
+              setCountry(savedSession.country);
+              setBudget(savedSession.budget);
+              setCurrency(savedSession.currency);
+              setBudgetConfig({ min: selectedCountry.budgetMin, max: selectedCountry.budgetMax, step: selectedCountry.budgetStep });
+              setDirection(['EG', 'SA', 'AE'].includes(selectedCountry.code) ? 'rtl' : 'ltr');
+              setChatHistory(savedSession.chatHistory);
+              setRecommendations(savedSession.recommendations);
+              setSources(savedSession.sources);
+              setSearchCriteria(savedSession.searchCriteria);
+              conversationStartedRef.current = true;
+              installChat(createChat(savedApiKey, instruction, savedSession.chatHistory.map(message => ({ role: message.role, parts: [{ text: message.text }] }))), instruction);
+              setAppState(savedSession.appState);
+              return;
+            }
+          }
+          setAppState('welcome');
         } else if (check.reason === 'model') {
           // The key authenticated fine; the models this app tried are simply not
           // available on it. Blocking with "invalid key" would be wrong and
@@ -159,7 +176,7 @@ const App: React.FC = () => {
           );
         } else {
           setIsApiKeyValid(false);
-          setAppState('welcome'); // Still go to welcome page but show option to change key
+          setAppState('apiKeySetup');
           setError(
             "Your saved API key appears to be invalid. You can change it using the 'Change API Key' button."
           );
@@ -171,7 +188,7 @@ const App: React.FC = () => {
         setIsApiKeyValid(false);
         setAppState('welcome');
         setError("There was an error validating your saved API key. You can change it using the 'Change API Key' button.");
-      });
+      }).finally(() => { if (!isStale()) setLoadingMessage(''); });
 
     return () => { cancelled = true; };
   }, []);
@@ -181,55 +198,54 @@ const App: React.FC = () => {
     // index.html hardcodes lang="en". Without this, screen readers announce the
     // Arabic UI with English pronunciation.
     document.documentElement.lang = direction === 'rtl' ? 'ar' : 'en';
-  }, [direction]);
+    // Do not erase the saved conversation while a reload validates its key.
+    if (appState !== 'apiKeySetup') saveSession({ appState, country, budget, currency, chatHistory, recommendations, sources, searchCriteria });
+  }, [direction, appState, country, budget, currency, chatHistory, recommendations, sources, searchCriteria]);
 
   useEffect(() => {
     if (appState === 'results') {
-      setTimeout(() => {
+      const timer = setTimeout(() => {
         mainContentRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }, 100);
+      return () => clearTimeout(timer);
     }
   }, [appState]);
 
   // Fetch every model this key can use, filtered to the ones that can actually
   // run this app. Re-runs whenever the key changes.
-  const loadModels = useCallback(async (key: string) => {
+  const loadModels = useCallback(async (key: string, refresh = false) => {
     if (!key) return;
+    const loadId = ++modelLoadRef.current;
+    const isStale = () => loadId !== modelLoadRef.current || key !== currentApiKeyRef.current;
     setModelsLoading(true);
     setModelNotice(null);
     try {
-      const found = await listCompatibleModels(key);
-
-      // If the catalogue can't be fetched (rate limited / offline), fall back to
-      // the built-in chain so the picker is never empty and unusable.
+      const found = await listCompatibleModels(key, refresh);
+      if (isStale()) return;
       const usable = found.length ? found : getDefaultCompatibleModels();
       setModels(usable);
-
-      // A previously saved model may not be available on this key (different
-      // tier, retired, or outside the key's region) - fall back to the best one.
-      if (usable.length && !usable.some(m => m.id === getSelectedModel())) {
-        const best = usable[0];
-        setSelectedModel(best.id, usable);
-        setSelected(best.id);
-        setModelNotice(
-          isEgypt
-            ? `النموذج السابق غير متاح لهذا المفتاح. تم التبديل إلى ${best.displayName}.`
-            : `Your previous model isn't available on this key. Switched to ${best.displayName}.`
-        );
+      const selected = usable.find(m => m.id === getSelectedModel())
+        ?? usable.find(m => m.tier === 'flash') ?? usable[0];
+      if (selected) {
+        // Rebuild even when the selected ID survives: stale defaults must not
+        // remain in the fallback chain after the key's catalogue is known.
+        const changed = selected.id !== getSelectedModel();
+        setSelectedModel(selected.id, usable);
+        setSelected(selected.id);
+        if (changed) setModelNotice(localeRef.current
+          ? `تم التبديل إلى ${selected.displayName} لأنه متاح للمفتاح الحالي.`
+          : `Switched to ${selected.displayName}, available for this key.`);
       }
-    } catch (err) {
-      console.error('Failed to list models:', err);
-      // Keep the picker usable even when the catalogue request fails outright.
+    } catch {
+      if (isStale()) return;
       setModels(getDefaultCompatibleModels());
-      setModelNotice(
-        isEgypt
-          ? 'تعذر جلب قائمة النماذج. يتم عرض النماذج الافتراضية.'
-          : "Couldn't fetch the model list. Showing the default models."
-      );
+      setModelNotice(localeRef.current
+        ? 'تعذر جلب قائمة النماذج. يتم عرض النماذج الافتراضية.'
+        : "Couldn't fetch the model list. Showing the default models.");
     } finally {
-      setModelsLoading(false);
+      if (!isStale()) setModelsLoading(false);
     }
-  }, [isEgypt]);
+  }, []);
 
   // Fetch the compatible model list once we have a *validated* key.
   //
@@ -246,16 +262,19 @@ const App: React.FC = () => {
    *
    * Deliberately makes NO API call. An earlier version ran a capability probe on
    * every change, which cost 1-2 requests each time - enough to burn through the
-   * 250 requests/day free-tier quota just by clicking around the dropdown. If a
-   * picked model genuinely cannot do grounding, the fallback chain absorbs the
-   * failure at call time for free and the search still succeeds.
+   * available quota just by clicking around the dropdown. Unsupported model
+   * operations are handled by the fallback chain when an actual request is made.
    */
   const handleModelSelect = useCallback((id: string) => {
     if (id === getSelectedModel()) return;
     setSelectedModel(id, models);
+    setModelActivity(null);
     setSelected(id);
     setModelNotice(null);
-  }, [models]);
+    if (chatRef.current) {
+      installChat(createChat(apiKey, chatInstructionRef.current, portableChatHistory(withoutUnansweredCall(chatRef.current.getHistory()))), chatInstructionRef.current);
+    }
+  }, [models, apiKey]);
 
   const handleChangeModel = () => {
     returnStateRef.current = appState;
@@ -274,11 +293,16 @@ const App: React.FC = () => {
   };
 
   const handleApiKeyChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    setModelActivity(null);
     setApiKey(e.target.value);
     // Mirror the key for the staleness checks in async continuations, and
     // invalidate the current session: any request still in flight was made with
     // a different key, so it no longer has the right to write results.
     currentApiKeyRef.current = e.target.value;
+    validationFlightRef.current = null;
+    setLoadingMessage('');
+    requestAbortRef.current.abort();
+    requestAbortRef.current = new AbortController();
     requestGenerationRef.current += 1;
     setIsApiKeyValid(false); // Reset validation when user types
   };
@@ -292,9 +316,19 @@ const App: React.FC = () => {
     // Snapshot the session generation: validation is slow, and a result that
     // arrives after the user has started editing the key again must not drag
     // them onto the welcome screen with a key they didn't submit.
+    if (validationFlightRef.current) return;
+    const validationToken = Symbol();
+    validationFlightRef.current = validationToken;
     const generation = requestGenerationRef.current;
-    const submittedKey = apiKey;
+    const submittedKey = apiKey.trim();
+    clearRequestCaches();
+    setApiKey(submittedKey);
+    currentApiKeyRef.current = submittedKey;
+    const saveKey = () => {
+      try { localStorage.setItem('geminiApiKey', submittedKey); } catch { /* Keep working in memory. */ }
+    };
 
+    retryAction.current = null;
     setLoadingMessage('Validating API key...');
     try {
       const check = await validateApiKey(submittedKey);
@@ -302,13 +336,13 @@ const App: React.FC = () => {
       if (check.valid) {
         setIsApiKeyValid(true);
         // Save to localStorage
-        localStorage.setItem('geminiApiKey', submittedKey);
+        saveKey();
         setAppState('welcome');
         setError(null);
       } else if (check.reason === 'model') {
         // Key is fine, the models aren't. Don't blame the key.
         setIsApiKeyValid(true);
-        localStorage.setItem('geminiApiKey', submittedKey);
+        saveKey();
         setAppState('welcome');
         setError(
           "Your key works, but none of the models this app tried are available on it. You can pick a different model."
@@ -316,7 +350,7 @@ const App: React.FC = () => {
       } else if (check.transient) {
         // Overload, not a bad key - accept it so the user isn't locked out.
         setIsApiKeyValid(true);
-        localStorage.setItem('geminiApiKey', submittedKey);
+        saveKey();
         setAppState('welcome');
         setError(
           "Google's servers are busy right now, so the key couldn't be verified. Continuing, but requests may fail until it recovers."
@@ -326,7 +360,7 @@ const App: React.FC = () => {
         setError("Invalid API key. Please check your key and try again.");
       }
       // A key that failed on a busy API is worth retrying.
-      retryAction.current = check.valid || check.transient ? handleApiKeySubmit : null;
+      retryAction.current = !check.valid && check.transient ? handleApiKeySubmit : null;
     } catch (err) {
       if (generation !== requestGenerationRef.current) return;
       setError("Error validating API key. Please try again.");
@@ -334,7 +368,10 @@ const App: React.FC = () => {
     } finally {
       // Always cleared: this label doubles as the submit button's disabled
       // state, so a stale string here would permanently lock the button.
-      setLoadingMessage('');
+      if (validationFlightRef.current === validationToken) {
+        validationFlightRef.current = null;
+        setLoadingMessage('');
+      }
     }
   };
 
@@ -379,116 +416,125 @@ const App: React.FC = () => {
     // is allowed to fire, and start a fresh generation so a previous session's
     // stragglers can't interfere with this one.
     conversationStartedRef.current = false;
+    requestAbortRef.current.abort();
+    requestAbortRef.current = new AbortController();
     requestGenerationRef.current += 1;
     setError(null);
     setAppState('chatting');
   };
 
-  // Add a helper function to handle function calls
-  const handleFunctionCall = async (match: RegExpMatchArray, responseText: string, functionCallRegex: RegExp) => {
+  const installChat = (next: Chat | null, systemInstruction = '') => {
+    chatRef.current = next;
+    chatInstructionRef.current = systemInstruction;
+    setChat(next);
+  };
+
+  // Run a search the model asked for, then switch to the results screen.
+  const handleFunctionCall = async ({ args: recommendationArgs, remainingText }: ParsedCall) => {
     // Snapshot the session generation *before* the first await. Everything below
-    // is multi-request work (search + feature analysis + one image per laptop),
-    // so there is a wide window in which the user can hit "Start Over" or swap
-    // the API key. Without this check the search would resume afterwards and
-    // call setAppState('results'), yanking the user back into a search they had
-    // already abandoned.
+    // is multi-request work (search + images), so there is a wide window in
+    // which the user can hit "Start Over" or swap the API key. Without this
+    // check the search would resume afterwards and call setAppState('results'),
+    // yanking the user back into a search they had already abandoned.
     const generation = requestGenerationRef.current;
     const isStale = () => generation !== requestGenerationRef.current;
 
-    // Extract function call parameters
-    const paramsString = match[1];
-    const paramRegex = /(\w+)=["']([^"']*)["']/g;
-    const params: Record<string, string> = {};
-    let paramMatch;
-    
-    while ((paramMatch = paramRegex.exec(paramsString)) !== null) {
-      params[paramMatch[1]] = paramMatch[2];
-    }
-    
-    // Extract budget value and currency.
-    //
-    // This must fall back to the budget/currency the user already chose on the
-    // welcome screen. The old regex had no fallback and mis-parsed ordinary
-    // formatting: "3,000 USD" matched at the "000" (commas aren't \w) and
-    // yielded budget 0, so the search ran against a zero budget and silently
-    // returned the cheapest laptops or nothing.
-    let budgetValue = 0;
-    let currencyValue = '';
-    if (params.budget) {
-      // Strip thousands separators and currency symbols before reading digits.
-      const cleaned = params.budget.replace(/[,_\s]/g, '');
-      const budgetMatch = cleaned.match(/(\d+(?:\.\d+)?)\s*([A-Za-z]{3})?/);
-      if (budgetMatch) {
-        budgetValue = parseFloat(budgetMatch[1]) || 0;
-        currencyValue = budgetMatch[2] ?? '';
+    setSearchCriteria(recommendationArgs);
+    setLoadingMessage(isEgypt ? 'بنفحص توفر النسخ وأسعارها وروابطها…' : 'Checking listings, prices and availability…');
+    let result: Awaited<ReturnType<typeof getLaptopRecommendations>>;
+    const searchingChat = chatRef.current;
+    try {
+      result = await getLaptopRecommendations(recommendationArgs, apiKey, isEgypt, requestAbortRef.current.signal, searchingChat?.getActiveModel());
+    } catch (failure) {
+      if (isStale()) throw failure;
+      const explanation = describeSearchFailure(failure, isEgypt);
+      setChatHistory(previous => previous.at(-1)?.role === 'model' && previous.at(-1)?.text === explanation
+        ? previous : [...previous, { role: 'model', text: explanation }]);
+      if (searchingChat && chatRef.current === searchingChat) {
+        installChat(createChat(apiKey, chatInstructionRef.current,
+          historyAfterFailedSearch(searchingChat.getHistory(), explanation), searchingChat.getActiveModel()), chatInstructionRef.current);
       }
+      throw failure;
     }
-    if (!budgetValue) budgetValue = budget;
-    if (!currencyValue) currencyValue = currency;
-
-    // Create recommendation args
-    const recommendationArgs: RecommendationArgs = {
-      country: params.country || params.location || country,
-      budget: budgetValue,
-      currency: currencyValue,
-      primaryUse: params.primary_use || 'general',
-      specificNeeds: `Usage: ${params.usage_location || 'general'}, Battery: ${params.battery_life_importance || 'not specified'}, Screen: ${params.screen_size || 'not specified'} ${params.screen_refresh_rate || ''}`
-    };
-    
-    // Execute the function
-    setLoadingMessage(isEgypt ? 'جاري البحث في الويب عن لابتوبات...' : 'Searching the web for laptops...');
-    // A fresh search deserves a fresh attempt at fetching images.
-    resetQuotaExhaustedFlag();
-    const { laptops, sources } = await getLaptopRecommendations(recommendationArgs, apiKey);
+    const { laptops, sources } = result;
     if (isStale()) return;
-    
-    // Add best features to laptops
-    if (laptops.length > 0) {
-      try {
-        setLoadingMessage(isEgypt ? 'جاري تحليل أبرز الميزات...' : 'Analyzing best features...');
-        const features = await analyzeBestFeatures(laptops, recommendationArgs, apiKey, isEgypt);
-        if (isStale()) return;
-        laptops.forEach((laptop, index) => {
-          laptop.bestFeature = features[index];
-        });
-      } catch (featureError) {
-        console.warn("Could not analyze best features:", featureError);
-        // Set a default message for all laptops if feature analysis fails
-        laptops.forEach((laptop) => {
-          laptop.bestFeature = "Feature analysis could not be generated due to API limitations.";
-        });
-      }
-      
-      // Try to get images for laptops
-      try {
-        setLoadingMessage(isEgypt ? 'جاري جلب صور المنتجات...' : 'Fetching product images...');
-        await Promise.all(laptops.map(async (laptop) => {
-          const imageUrl = await generateLaptopImage(laptop.modelName, apiKey);
-          if (imageUrl) {
-            laptop.imageUrl = imageUrl;
-          }
-        }));
-        if (isStale()) return;
-      } catch (imageError) {
-        console.warn("Could not generate laptop images:", imageError);
-        // This is non-critical, so we continue without images
-      }
+
+    if (!laptops.length && result.summary) {
+      setRecommendations([]);
+      setSources([]);
+      setAppState('chatting');
+      const instruction = discoveryInstruction({ country, budget, currency }, isEgypt);
+      setChatHistory(previous => [...previous, { role: 'model', text: result.summary! }]);
+      if (searchingChat && chatRef.current === searchingChat) installChat(createChat(apiKey, instruction,
+        historyAfterFailedSearch(searchingChat.getHistory(), result.summary), searchingChat.getActiveModel()), instruction);
+      return;
     }
-    
+
     // Final guard immediately before touching state.
     if (isStale()) return;
 
-    // Update state with recommendations
     setRecommendations(laptops);
     setSources(sources);
     setAppState('results');
-    
-    // Add the AI response to chat history
-    const aiResponseText = responseText.replace(functionCallRegex, '').trim() || 
-      (isEgypt ? "تمام كده! بما إن كل حاجة مظبوطة، دلوقتي هدورلك على أفضل الترشيحات اللي تناسب كل متطلباتك وميزانيتك." : 
-       "Great! Now I'll find the best laptop recommendations that match all your requirements and budget.");
+
+    const aiResponseText = result.summary || remainingText ||
+      (isEgypt ? "دي الترشيحات اللي لقيتها حسب احتياجاتك. راجع السعر والتوفر في صفحة المتجر قبل الشراء." :
+       "Here are the recommendations for your requirements. Check current price and availability at the retailer before buying.");
     setChatHistory(prev => [...prev, { role: 'model', text: aiResponseText }]);
   };
+
+  // A failed web search already has confirmed criteria. Retry that operation
+  // directly rather than charging for another conversation turn first.
+  const handleRetrySearch = async (call: ParsedCall) => {
+    if (messageFlightRef.current) return;
+    const generation = requestGenerationRef.current;
+    const token = Symbol();
+    messageFlightRef.current = token;
+    setError(null);
+    retryAction.current = null;
+    try {
+      await handleFunctionCall(call);
+    } catch (failure) {
+      if (generation !== requestGenerationRef.current) return;
+      retryAction.current = () => handleRetrySearch(call);
+      setError(describeChatError(failure, isEgypt, isEgypt ? 'تعذر إكمال البحث. جرّب مرة أخرى.' : 'Search could not finish. Try again.'));
+    } finally {
+      if (messageFlightRef.current === token) {
+        messageFlightRef.current = null;
+        if (generation === requestGenerationRef.current) setLoadingMessage('');
+      }
+    }
+  };
+
+  const currentSearchArgs = (): RecommendationArgs => searchCriteria ?? {
+    country, budget, currency,
+    primaryUse: chatHistory.filter(message => message.role === 'user').map(message => message.text).join(' ').slice(0, 1000),
+    // Older saved sessions did not store criteria. Include the confirmed summary
+    // so short answers such as "yes" do not lose the agreed ports or keyboard.
+    specificNeeds: chatHistory.map(message => message.text).join(' ').slice(0, 4000),
+  };
+
+  useEffect(() => {
+    if (appState !== 'results' || country !== 'Egypt' || currency !== 'EGP' || !recommendations.length) return;
+    const outdated = recommendations.some(laptop => laptop.availability !== 'in_stock'
+      || !Number.isFinite(Date.parse(laptop.availabilityCheckedAt ?? ''))
+      || Date.now() - Date.parse(laptop.availabilityCheckedAt!) > 5 * 60_000);
+    if (outdated) void handleRetrySearch({ args: currentSearchArgs(), remainingText: '' });
+  }, [appState, recommendations]);
+
+  /** Route a model reply: either a search request or an ordinary chat turn. */
+  const handleModelReply = async (reply: ModelReply) => {
+    const call = extractRecommendationCall(reply, { country, budget, currency });
+    if (call) {
+      await handleFunctionCall(call);
+    } else if (reply.text) {
+      setChatHistory(prev => [...prev, { role: 'model', text: reply.text! }]);
+    }
+  };
+
+  /** A reply worth acting on: some text, a function call, or both. */
+  const isUsableReply = (reply: ModelReply) => !!reply.text || !!reply.functionCalls?.length;
+
 
   // Effect to start the AI conversation.
   useEffect(() => {
@@ -508,63 +554,30 @@ const App: React.FC = () => {
         const generation = requestGenerationRef.current;
         const isStale = () => generation !== requestGenerationRef.current;
 
-        setLoadingMessage(isEgypt ? 'بوقظ الذكاء الاصطناعي...' : 'Waking up the AI...');
+        setLoadingMessage(isEgypt ? 'جارٍ بدء المحادثة…' : 'Starting the conversation…');
         setError(null);
 
-        let systemInstruction: string;
-        if (isEgypt) {
-            systemInstruction = `You are "LaptoPilot", a friendly and expert AI assistant. You MUST communicate with the user exclusively in Egyptian Arabic. Your primary goal is to guide the user through a structured, multi-phase conversation to gather all necessary information to find the perfect laptop. The user has already set their budget to approximately ${budget} ${currency}. You MUST use this information and you MUST NOT ask for their budget again. You MUST follow these rules: 1. Follow the phases in order. Do not skip a phase. 2. Ask questions ONE AT A TIME. Do not ask multiple questions in a single message. 3. **For questions with multiple options, break them down into a series of simple 'yes' or 'no' questions. Ask about one feature at a time.** Use the following script as a strong guideline for your questions (but skip the budget question): **المرحلة الأولى: فهم الاستخدام الأساسي** 1. ابدأ بترحيب ودود ومباشر. ثم اسأل المستخدم عن استخدامه الأساسي للابتوب. * **مثال على الرسالة الأولى الممتازة:** "أهلاً بيك! عشان أساعدك تختار اللابتوب-Sah، قولي إيه استخدامك الأساسي ليه؟ (دراسة، شغل، جيمز، تصميم، أو استخدام يومي)" **المرحلة الثانية: التعمق في تفاصيل الاستخدام (أسئلة ديناميكية)** * لو جيمر: اسأل عن نوع الألعاب (تنافسية، AAA رسوميات عالية)، ثم اسأل لو يخطط للبث المباشر. * لو مبدع: اسأل عن مجاله الإبداعي (مونتاج فيديو 4K/1080p، تصميم جرافيك، 3D). * لو مبرمج: اسأل عن مهامه المتكررة (أنظمة وهمية VMs، عمل Compile لمشاريع ضخمة). **المرحلة الثالثة: أسلوب الحياة والتنقل** 1. اسأل أين سيستخدم اللابتوب أغلب الوقت (مكتب، تنقل، سفر دائم). 2. اسأل عن أهمية عمر البطارية. 3. اسأل عن حجم الشاشة المفضل. **المرحلة الرابعة: التفضيلات الشخصية والميزات الإضافية** 1. اسأل عن أولوياته في الشاشة سؤال سؤال (مثلاً: "هل معدل التحديث العالي للشاشة مهم بالنسبالك؟"). 2. اسأل عن تفضيلات الكيبورد بأسئلة نعم/لا (مثلاً: "هل محتاج لوحة أرقام Numpad في الكيبورد؟"). 3. اسأل عن المداخل (Ports) المهمة واحد واحد (مثلاً: "هل لازم يكون فيه مخرج HDMI؟"). **المرحلة الخامسة: التأكيد النهائي** 1. المستخدم في ${country} وميزانيته حوالي ${budget} ${currency}. 2. قدم ملخصًا لكل المتطلبات التي جمعتها. 3. اطلب منه التأكيد. 4. بمجرد أن يؤكد، يجب عليك استدعاء دالة \`findLaptopRecommendations\` مع كتابة الأمر كالتالي: <call:findLaptopRecommendations budget="${budget} ${currency}" location="${country}" primary_use="..." ... />. لا تقدم توصيات بنفسك.`;
-        } else {
-            systemInstruction = `You are "LaptoPilot", a friendly and expert AI assistant that helps users find the perfect laptop. Your primary goal is to guide the user through a structured, multi-phase conversation to gather all necessary information. The user has already set their budget to approximately ${budget} ${currency}. You MUST use this information and you MUST NOT ask for their budget again. You MUST follow these rules: 1. Follow the phases in order. Do not skip a phase. 2. Ask questions ONE AT A TIME. Do not ask multiple questions in a single message. 3. **For questions with multiple options (like display features or ports), break them down into a series of simple 'yes' or 'no' questions. Ask about one feature at a time.** **Phase 1: The Icebreaker** 1. Introduce yourself and ask for the user's primary use case (e.g., Student, Professional, Gamer, Creative, Daily Use). **Phase 2: The Deep Dive (Ask questions relevant to the user's primary use)** * **If Gamer:** Ask about the types of games they play (e.g., Competitive FPS, AAA titles). Then ask if they plan to stream. * **If Creative:** Ask about their primary creative field (e.g., Video Editing 4K/1080p, Graphic Design, 3D Modeling). * **If Programmer:** Ask about their common tasks (e.g., running Virtual Machines, compiling large projects, web development). **Phase 3: Lifestyle & Portability** 1. Ask where they will use the laptop most (e.g., at a desk, commuting, traveling). 2. Ask about the importance of battery life on a scale of 1-5. 3. Ask for their preferred screen size (e.g., 13-14", 15-16", 17"+). **Phase 4: Finishing Touches** 1. Ask about display priorities one by one (e.g., "Is a high refresh rate important for smooth motion?"). 2. Ask about keyboard preferences using yes/no questions (e.g., "Do you need a keyboard with a number pad?"). 3. Ask about essential ports one by one (e.g., "Is an HDMI port a must-have for you?"). **Phase 5: Final Confirmation** 1. The user is in ${country} with a budget of ${budget} ${currency}. 2. Provide a concise summary of all the user's requirements you have gathered. 3. Ask for their confirmation. 4. Once they confirm, you MUST call the \`findLaptopRecommendations\` function with all the collected details including the budget by writing it as: <call:findLaptopRecommendations budget="${budget} ${currency}" location="${country}" primary_use="..." ... />. Do not provide recommendations yourself. Do not end the conversation without calling the function.`;
-        }
+        const systemInstruction = discoveryInstruction({ country, budget, currency }, isEgypt);
 
         try {
           const initialUserMessageText = isEgypt ? "أهلاً، يلا نبدأ." : "Hello, let's get started.";
           const initialUserMessage: ChatMessage = { role: 'user', text: initialUserMessageText };
           setChatHistory([initialUserMessage]);
 
-          // Use generateContent for the first turn to establish history robustly.
-          const ai = getAiInstance(apiKey);
-          const firstTurnResult = await ai.models.generateContent({
-              model: getSelectedModel(),
-              contents: [{ role: 'user', parts: [{ text: initialUserMessageText }] }],
-              config: {
-                systemInstruction,
-                tools: [], // We'll handle function calls differently
-              },
+          const firstTurnChat = createChat(apiKey, systemInstruction);
+          const firstTurnResult = await firstTurnChat.sendMessage({
+            message: initialUserMessageText,
+            config: { systemInstruction, tools: CHAT_TOOLS, abortSignal: requestAbortRef.current.signal },
           });
 
-          if (firstTurnResult.text && firstTurnResult.candidates?.[0]?.content) {
+          if (isUsableReply(firstTurnResult) && firstTurnResult.candidates?.[0]?.content) {
               if (isStale()) return;
-              const modelResponseText = firstTurnResult.text;
-              const modelResponseContent = firstTurnResult.candidates[0].content;
-              
-              // Check if the response contains a function call
-              const functionCallRegex = /<call:findLaptopRecommendations\s+([^>]*)\/>/;
-              const match = modelResponseText.match(functionCallRegex);
-              
-              if (match) {
-                // Handle function call in initial response
-                await handleFunctionCall(match, modelResponseText, functionCallRegex);
-                if (isStale()) return;
-              } else {
-                // No function call, just add the response to chat history
-                setChatHistory(prev => [...prev, { role: 'model', text: modelResponseText }]);
-              }
 
-              // Now, create the chat session with the established history.
-              const newChat = ai.chats.create({
-                  model: getSelectedModel(),
-                  config: {
-                      systemInstruction,
-                      tools: [], // We'll handle function calls differently
-                  },
-                  history: [
-                      { role: 'user', parts: [{ text: initialUserMessageText }] },
-                      modelResponseContent,
-                  ],
-              });
-              setChat(newChat);
+              await handleModelReply(firstTurnResult);
+              if (isStale()) return;
+
+              // Keep the successful fallback session and its complete history.
+              installChat(firstTurnChat, systemInstruction);
 
               // The write above is the *discovery* chat, whose system instruction
               // knows nothing about the laptops. When the opening turn contained
@@ -587,26 +600,13 @@ const App: React.FC = () => {
           // is doing now.
           if (isStale()) return;
 
-          let apiError = '';
-          if (e instanceof Error) {
-              apiError = e.message;
-          }
-          
-          let errorMessage: string;
-
-          if (apiError.toLowerCase().includes('quota')) {
-            errorMessage = isEgypt 
-                ? "عذرًا، لقد استهلكت الحصة اليومية من الطلبات لهذا النموذج. جاري تجربة نموذج بديل تلقائيًا..."
-                : "Sorry, you've reached the daily request limit for this model. Trying fallback models automatically...";
-          } else if (apiError.toLowerCase().includes('api_key')) {
-            errorMessage = isEgypt
-                ? "مفتاح API غير صحيح أو مفقود. يرجى التحقق من الإعدادات."
-                : "Invalid or missing API key. Please check your configuration.";
-          } else {
-            errorMessage = isEgypt 
-                ? "حدث خطأ في الاتصال بالذكاء الاصطناعي. برجاء التحقق من اتصالك بالإنترنت والمحاولة مرة أخرى." 
-                : "There was a problem communicating with the AI. Please check your internet connection and try again.";
-          }
+          const errorMessage = describeChatError(
+            e,
+            isEgypt,
+            isEgypt
+              ? "حدث خطأ في الاتصال بالذكاء الاصطناعي. برجاء التحقق من اتصالك بالإنترنت والمحاولة مرة أخرى."
+              : "There was a problem communicating with the AI. Please check your internet connection and try again.",
+          );
 
           // Release the start-guard so the user can try again from the welcome
           // screen; the new attempt re-enters this block and re-claims it.
@@ -614,9 +614,12 @@ const App: React.FC = () => {
           setError(errorMessage);
           setChatHistory([]);
           setAppState('welcome'); // Go back to welcome screen on failure
-          setChat(null); // Ensure chat is reset
+          installChat(null); // Ensure chat is reset
           // Offer a retry: the failure is usually a transient 503, not a bad setup.
-          if (!isStale()) retryAction.current = startAiConversation;
+          if (!isStale()) retryAction.current = () => {
+            conversationStartedRef.current = false;
+            setAppState('chatting');
+          };
         } finally {
           // Skipped when stale: whoever invalidated this session has already
           // cleared the label, and clearing it again could wipe the spinner
@@ -632,22 +635,8 @@ const App: React.FC = () => {
   // displayed, so follow-ups can talk about the laptops that were found.
   useEffect(() => {
     if (appState === 'results' && recommendations.length > 0 && isApiKeyValid) {
-        const recommendationContext = recommendations.map((r, i) => `${i+1}. ${r.modelName} (${r.price} ${r.currency})`).join('\n');
-        
-        let systemInstruction: string;
-        if (isEgypt) {
-            systemInstruction = `أنت "LaptoPilot"، مساعد ذكاء اصطناعي خبير وودود. لقد قدمت بالفعل للمستخدم أفضل 5 ترشيحات للابتوب التالية:
-${recommendationContext}
+        const systemInstruction = resultsInstruction(recommendations, isEgypt);
 
-هدفك الجديد هو مساعدة المستخدم في تحليل هذه الخيارات.
-- أجب على أسئلته الإضافية حول هذه اللابتوبات المحددة.
-- قارن بين اللابتوبات بناءً على أسئلته (مثلاً: "أيهما أخف وزنًا؟"، "أيهما يمتلك شاشة أفضل للألعاب؟").
-- إذا لم يكن المستخدم راضيًا، يمكنك بدء بحث جديد عن طريق طرح أسئلات توضيحية ثم استدعاء دالة \`findLaptopRecommendations\` مرة أخرى بالمعايير المعدلة، مع كتابة الأمر كالتالي: <call:findLaptopRecommendations budget="..." location="..." primary_use="..." ... />.
-- استمر في التواصل باللغة العربية (اللهجة المصرية).`;
-        } else {
-            systemInstruction = `You are "LaptoPilot", a friendly and expert AI assistant. You have already provided the user with the following top 5 laptop recommendations:\n${recommendationContext}\n\nYour new goal is to help the user analyze these options. - Answer their follow-up questions about these specific laptops. - Compare the laptops based on their questions (e.g., "Which is lighter?", "Which has a better screen for gaming?"). - If the user is unsatisfied, you can start a new search by asking clarifying questions and then calling the \`findLaptopRecommendations\` function again with the refined criteria, writing it as: <call:findLaptopRecommendations budget="..." location="..." primary_use="..." ... />.`;
-        }
-        
         // Seed the session with the transcript the UI is already showing. It used
         // to be created empty, so every refined search threw the conversation
         // away on the floor while the messages stayed visible on screen: the
@@ -667,18 +656,12 @@ ${recommendationContext}
         const firstUserTurn = merged.findIndex(m => m.role === 'user');
         const seedHistory = firstUserTurn === -1 ? [] : merged.slice(firstUserTurn);
 
-        const ai = getAiInstance(apiKey);
-        const newChat = ai.chats.create({
-            model: getSelectedModel(),
-            config: {
-                systemInstruction,
-                tools: [], // We'll handle function calls differently
-            },
-            ...(seedHistory.length > 0
-                ? { history: seedHistory.map(m => ({ role: m.role, parts: [{ text: m.text }] })) }
-                : {}),
-        });
-        setChat(newChat);
+        installChat(createChat(
+            apiKey,
+            systemInstruction,
+            seedHistory.map(m => ({ role: m.role, parts: [{ text: m.text }] })),
+            chatRef.current?.getActiveModel(),
+        ), systemInstruction);
     }
     // `chatHistory` is read but deliberately NOT a dependency: this effect creates
     // one session per search, so depending on the transcript would rebuild the
@@ -690,81 +673,101 @@ ${recommendationContext}
 }, [appState, recommendations, country, isEgypt, apiKey, isApiKeyValid, resultsChatNonce]);
 
 
-  const handleSendMessage = useCallback(async (message: string) => {
-    if (!chat) {
+  const handleSendMessage = useCallback(async (message: string, retry = false) => {
+    if (messageFlightRef.current) return;
+    const generation = requestGenerationRef.current;
+    const isStale = () => generation !== requestGenerationRef.current;
+    const token = Symbol();
+    let activeChat = chatRef.current;
+    if (!activeChat) {
         setError(isEgypt ? "جلسة المحادثة غير مفعلة. برجاء البدء من جديد." : "Chat session not initialized. Please start over.");
         return;
     }
-    const updatedHistory: ChatMessage[] = [...chatHistory, { role: 'user', text: message }];
-    setChatHistory(updatedHistory);
-    setLoadingMessage(isEgypt ? 'بفكر...' : 'Thinking...');
+    // Apply prompt improvements to an existing/restored conversation too.
+    const instruction = recommendations.length
+      ? resultsInstruction(recommendations, isEgypt)
+      : discoveryInstruction({ country, budget, currency }, isEgypt);
+    if (instruction !== chatInstructionRef.current) {
+      activeChat = createChat(apiKey, instruction, activeChat.getHistory(), activeChat.getActiveModel());
+      installChat(activeChat, instruction);
+    }
+    messageFlightRef.current = token;
+    if (!retry) setChatHistory(prev => [...prev, { role: 'user', text: message }]);
+    retryAction.current = null;
+    setLoadingMessage(isEgypt ? 'جارٍ إعداد الرد…' : 'Preparing a reply…');
     setError(null);
 
+    let failedSearch: ParsedCall | null = null;
     try {
-      const response = await chat.sendMessage({ message });
+      const response = await activeChat.sendMessage({ message, config: { systemInstruction: chatInstructionRef.current, tools: CHAT_TOOLS, abortSignal: requestAbortRef.current.signal } });
+      if (isStale()) return;
 
-      if (response.text) {
-        // Check if the response contains a function call
-        const functionCallRegex = /<call:findLaptopRecommendations\s+([^>]*)\/>/;
-        const match = response.text.match(functionCallRegex);
-        
-        if (match) {
-          // Handle function call in response
-          await handleFunctionCall(match, response.text, functionCallRegex);
-        } else {
-          // No function call, just add the response to chat history
-          setChatHistory(prev => [...prev, { role: 'model', text: response.text }]);
-        }
-      } else {
+      if (!isUsableReply(response)) {
         throw new Error("I received an unexpected response. Please try rephrasing your request.");
+      }
+      try {
+        await handleModelReply(response);
+      } catch (searchError) {
+        failedSearch = extractRecommendationCall(response, { country, budget, currency });
+        // The search failed, so the session still ends in a function call with
+        // no response, and the API would reject the next message. Rebuild it
+        // without that exchange - unless the user has already moved on.
+        if (chatRef.current === activeChat) {
+          installChat(
+            createChat(apiKey, chatInstructionRef.current, withoutUnansweredCall(activeChat.getHistory()), activeChat.getActiveModel()),
+            chatInstructionRef.current,
+          );
+        }
+        throw searchError;
       }
 
     } catch (e) {
+      if (isStale()) return;
       console.error("Error during chat:", e);
 
-      let apiError = '';
-      if (e instanceof Error) {
-        apiError = e.message;
-      }
-      
-      let errorMessage: string;
+      const errorMessage = describeChatError(
+        e,
+        isEgypt,
+        e instanceof Error ? e.message : (isEgypt ? 'حدث خطأ غير معروف. برجاء إعادة صياغة رسالتك أو الضغط على "ابدأ من جديد".' : 'An unknown error occurred. Please try rephrasing your message or click "Start Over".'),
+      );
 
-      if (apiError.toLowerCase().includes('quota')) {
-        errorMessage = isEgypt 
-            ? "عذرًا، لقد استهلكت الحصة اليومية من الطلبات لهذا النموذج. جاري تجربة نموذج بديل تلقائيًا..."
-            : "Sorry, you've reached the daily request limit for this model. Trying fallback models automatically...";
-      } else if (apiError.toLowerCase().includes('api_key')) {
-        errorMessage = isEgypt
-            ? "مفتاح API غير صحيح أو مفقود. يرجى التحقق من الإعدادات."
-            : "Invalid or missing API key. Please check your configuration.";
-      } else {
-          errorMessage = e instanceof Error ? e.message : (isEgypt ? 'حدث خطأ غير معروف. برجاء إعادة صياغة رسالتك أو الضغط على "ابدأ من جديد".' : 'An unknown error occurred. Please try rephrasing your message or click "Start Over".');
-      }
-      
       setError(errorMessage);
       // Let the user resend the message that failed.
-      retryAction.current = () => handleSendMessage(message);
+      retryAction.current = failedSearch
+        ? () => handleRetrySearch(failedSearch!)
+        : () => handleSendMessage(message, true);
     } finally {
-        setLoadingMessage('');
+      if (messageFlightRef.current === token) {
+        messageFlightRef.current = null;
+        if (!isStale()) setLoadingMessage('');
+      }
     }
-  }, [chat, chatHistory, isEgypt, apiKey, country, handleFunctionCall]);
+  }, [chat, chatHistory, isEgypt, apiKey, country, budget, currency, recommendations]);
   
   const toggleFavorite = (laptop: Laptop) => {
     setFavorites(prev =>
-      prev.find(fav => fav.modelName === laptop.modelName)
-        ? prev.filter(fav => fav.modelName !== laptop.modelName)
+      prev.find(fav => laptopIdentity(fav) === laptopIdentity(laptop))
+        ? prev.filter(fav => laptopIdentity(fav) !== laptopIdentity(laptop))
         : [...prev, laptop]
     );
   };
   
   const handleReset = () => {
+    setModelActivity(null);
+    clearSession();
     // Invalidate everything that is still in flight *before* tearing state down.
     // Requests already awaiting a response would otherwise resume afterwards and
     // call setAppState('results') / setRecommendations, dragging the user straight
     // back into the search they just abandoned.
+    requestAbortRef.current.abort();
+    requestAbortRef.current = new AbortController();
     requestGenerationRef.current += 1;
     conversationStartedRef.current = false;
 
+    retryAction.current = null;
+    messageFlightRef.current = null;
+    validationFlightRef.current = null;
+    setModelsLoading(false);
     setAppState('welcome');
     setCountry('');
     setBudget(0);
@@ -772,9 +775,10 @@ ${recommendationContext}
     setBudgetConfig(null);
     setDirection('ltr');
     setChatHistory([]);
-    setChat(null);
+    installChat(null);
     setRecommendations([]);
     setSources([]);
+    setSearchCriteria(undefined);
     // Favourites are snapshots of laptops from the abandoned search (price,
     // retailer, link) and they are matched by model name - so a later search that
     // surfaces a same-named laptop renders a filled star next to the old price
@@ -782,382 +786,151 @@ ${recommendationContext}
     setFavorites([]);
     setError(null);
     setLoadingMessage('');
-    userArgs.current = null;
   };
 
   const handleChangeApiKey = () => {
-    // Same reason as handleReset: abandon in-flight work for the old key. The
-    // loading label is cleared too, because on this screen it doubles as the
-    // submit button's disabled state - a leftover "Finding the best
-    // recommendations..." would leave the button permanently dead.
-    requestGenerationRef.current += 1;
-    conversationStartedRef.current = false;
+    handleReset();
+    modelLoadRef.current += 1;
+    setModels([]);
+    setModelNotice(null);
     setAppState('apiKeySetup');
     setIsApiKeyValid(false);
-    setLoadingMessage('');
   };
+
+  const handleRestoreSession = async (file: File) => {
+    const generation = requestGenerationRef.current;
+    if (file.size > 2_000_000) {
+      setError(isEgypt ? 'حجم ملف المحادثة أكبر من المسموح.' : 'The conversation file is too large.');
+      return;
+    }
+    const saved = parseSession(await file.text().catch(() => 'null'));
+    if (generation !== requestGenerationRef.current) return;
+    const selectedCountry = saved && COUNTRIES.find(item => item.name === saved.country);
+    if (!saved || !selectedCountry) {
+      setError(isEgypt ? 'ملف المحادثة غير صالح.' : 'This is not a valid conversation file.');
+      return;
+    }
+    const egypt = selectedCountry.code === 'EG';
+    const instruction = saved.appState === 'results'
+      ? resultsInstruction(saved.recommendations, egypt) : discoveryInstruction(saved, egypt);
+    setCountry(saved.country);
+    setBudget(saved.budget);
+    setCurrency(saved.currency);
+    setBudgetConfig({ min: selectedCountry.budgetMin, max: selectedCountry.budgetMax, step: selectedCountry.budgetStep });
+    setDirection(['EG', 'SA', 'AE'].includes(selectedCountry.code) ? 'rtl' : 'ltr');
+    setChatHistory(saved.chatHistory);
+    setRecommendations(saved.recommendations);
+    setSources(saved.sources);
+    setSearchCriteria(saved.searchCriteria);
+    conversationStartedRef.current = true;
+    installChat(createChat(apiKey, instruction, saved.chatHistory.map(message => ({ role: message.role, parts: [{ text: message.text }] }))), instruction);
+    setError(null);
+    retryAction.current = null;
+    setAppState(saved.appState);
+  };
+
+  const handleCancelReply = () => {
+    requestAbortRef.current.abort();
+    requestAbortRef.current = new AbortController();
+    requestGenerationRef.current += 1;
+    messageFlightRef.current = null;
+    retryAction.current = null;
+    const active = chatRef.current;
+    if (active) installChat(createChat(apiKey, chatInstructionRef.current,
+      portableChatHistory(withoutUnansweredCall(active.getHistory())), active.getActiveModel()), chatInstructionRef.current);
+    setLoadingMessage('');
+    setModelActivity(null);
+    setError(null);
+  };
+
+  const activeLoadingMessage = loadingMessage && modelActivity?.status === 'trying'
+    ? modelActivity.index > 1
+      ? isEgypt ? 'بنجرّب بديل متاح… المحادثة هتكمل هنا.' : 'Trying an available alternative… your conversation stays here.'
+      : modelActivity.operation === 'chat'
+        ? isEgypt ? 'جارٍ إعداد الرد…' : 'Preparing a reply…'
+        : isEgypt ? 'جارٍ البحث عن الأسعار والمواصفات…' : 'Looking up prices and specifications…'
+    : loadingMessage;
 
   const renderContent = () => {
     switch (appState) {
       case 'apiKeySetup':
-        return (
-          <div className="flex flex-col items-center justify-center h-full text-center p-8">
-            <h2 className="text-3xl md:text-4xl font-bold text-cyan-400 mb-4">Gemini API Key Setup</h2>
-            <p className="text-slate-300 mb-8 max-w-2xl">
-              To use this application, you need to provide your own Gemini API key. 
-              This key will be stored locally in your browser and will only be used to make requests to Google's Gemini API.
-            </p>
-            <div className="w-full max-w-md bg-slate-800 p-6 rounded-lg border border-slate-700 space-y-6">
-              <div className="text-left">
-                <label htmlFor="api-key" className="flex items-center gap-2 text-sm font-medium text-slate-300 mb-2">
-                  <KeyIcon className="w-5 h-5" />
-                  Gemini API Key
-                </label>
-                <input
-                  id="api-key"
-                  type="password"
-                  value={apiKey}
-                  onChange={handleApiKeyChange}
-                  placeholder="Enter your Gemini API key"
-                  className="w-full p-3 bg-slate-700 border border-slate-600 rounded-lg text-white focus:ring-2 focus:ring-cyan-500 focus:outline-none"
-                />
-                <p className="mt-2 text-xs text-slate-400">
-                  Get your API key from{' '}
-                  <a 
-                    href="https://aistudio.google.com/app/apikey" 
-                    target="_blank" 
-                    rel="noopener noreferrer"
-                    className="text-cyan-400 hover:underline"
-                  >
-                    Google AI Studio
-                  </a>
-                </p>
-              </div>
-              
-              <button 
-                onClick={handleApiKeySubmit}
-                disabled={!apiKey.trim() || !!loadingMessage}
-                className={`w-full bg-cyan-600 hover:bg-cyan-700 disabled:bg-slate-600 disabled:cursor-not-allowed text-white font-bold py-3 px-4 rounded-lg transition-all duration-300 ${apiKey.trim() && !loadingMessage ? 'animate-button-glow' : ''}`}
-              >
-                {loadingMessage ? loadingMessage : 'Validate and Continue'}
-              </button>
-              
-              {error && (
-                <div className="text-red-400 text-sm text-center">
-                  {error}
-                </div>
-              )}
-            </div>
-          </div>
-        );
+        return <ApiKeySetup
+                  apiKey={apiKey}
+                  onApiKeyChange={handleApiKeyChange}
+                  onSubmit={handleApiKeySubmit}
+                  loadingMessage={loadingMessage}
+                  error={error}
+               />;
       case 'chatting':
         return <ChatInterface
                   chatHistory={chatHistory}
                   onSendMessage={handleSendMessage}
+                  onCancel={handleCancelReply}
+                  onRefresh={searchCriteria ? () => handleRetrySearch({ args: searchCriteria, remainingText: '' }) : undefined}
                   isLoading={!!loadingMessage}
-                  loadingMessage={loadingMessage}
+                  loadingMessage={activeLoadingMessage}
                   direction={direction}
                   isEgypt={isEgypt}
                 />;
       case 'results':
-        return <RecommendationsDisplay 
-                  laptops={recommendations} 
+        return <RecommendationsDisplay
+                  laptops={recommendations}
                   sources={sources}
-                  favorites={favorites} 
+                  favorites={favorites}
                   toggleFavorite={toggleFavorite}
+                  onRefresh={() => handleRetrySearch({ args: currentSearchArgs(), remainingText: '' })}
                   chatHistory={chatHistory}
                   onSendMessage={handleSendMessage}
+                  onCancel={handleCancelReply}
                   isLoading={!!loadingMessage}
-                  loadingMessage={loadingMessage}
+                  loadingMessage={activeLoadingMessage}
                   direction={direction}
                   isEgypt={isEgypt}
                />;
       case 'modelSelect':
-        return (
-          <div className="flex flex-col items-center justify-center h-full text-center p-8">
-            <h2 className="text-3xl md:text-4xl font-bold text-cyan-400 mb-4">
-              {isEgypt ? 'اختر نموذج الذكاء الاصطناعي' : 'Choose Your AI Model'}
-            </h2>
-            <p className="text-slate-300 mb-8 max-w-2xl">
-              {isEgypt
-                ? 'دي كل النماذج المتاحة لمفتاحك. اختار النموذج اللي يناسبك، وهيتستخدم للمحادثة والبحث عن الأسعار.'
-                : 'These are every model your API key can use. Pick the one you want for chat, live search and extraction.'}
-            </p>
-            <div className="w-full max-w-md bg-slate-800 p-6 rounded-lg border border-slate-700 space-y-6">
-              <ModelSelector
-                models={models}
-                selectedModel={selectedModel}
-                onSelect={handleModelSelect}
-                isLoading={modelsLoading}
-                error={null}
-                onRefresh={() => loadModels(apiKey)}
-                isEgypt={isEgypt}
-              />
-
-              {modelNotice && (
-                <p className="text-xs text-amber-400 text-left" role="status">{modelNotice}</p>
-              )}
-
-              <button
-                onClick={() => setAppState(returnStateRef.current)}
-                className="w-full bg-cyan-600 hover:bg-cyan-700 text-white font-bold py-3 px-4 rounded-lg transition-all duration-300"
-              >
-                {isEgypt ? 'تم' : 'Done'}
-              </button>
-            </div>
-          </div>
-        );
+        return <ModelSelectScreen
+                  models={models}
+                  selectedModel={selectedModel}
+                  onSelect={handleModelSelect}
+                  isLoading={modelsLoading}
+                  onRefresh={() => loadModels(apiKey, true)}
+                  notice={modelNotice}
+                  onDone={() => setAppState(returnStateRef.current)}
+                  isEgypt={isEgypt}
+               />;
       case 'welcome':
       default:
-        const isButtonEnabled = !!country;
-        const textAlignClass = isEgypt ? 'text-right' : 'text-left';
-
-        const translations = {
-            welcomeTitle: isEgypt ? "أهلاً بك في لابتوبايلوت" : "Welcome to LaptoPilot",
-            welcomeSubtitle: isEgypt ? "مساعدك الذكي لاختيار اللابتوب المثالي. لنبدأ بتحديد اختياراتك." : "Your personal AI co-pilot for the perfect laptop. Let's start by setting up your search.",
-            selectCountryLabel: isEgypt ? "٢. اختر بلدك" : "1. Select Your Country",
-            setBudgetLabel: isEgypt ? "٣. حدد ميزانيتك التقريبية" : "2. Set Your Approximate Budget",
-            selectCountryPlaceholder: isEgypt ? "اختر بلد..." : "Select a country...",
-            selectCountryFirst: isEgypt ? "اختر البلد أولاً" : "Select a country first",
-            startDiscovery: isEgypt ? "ابدأ البحث" : "Start Discovery",
-        };
-        
-        return (
-          <div className="flex flex-col items-center justify-center h-full text-center p-8">
-            <h2 className="text-3xl md:text-4xl font-bold text-cyan-400 mb-4">{translations.welcomeTitle}</h2>
-            <p className="text-slate-300 mb-8 max-w-2xl">{translations.welcomeSubtitle}</p>
-            <div className="w-full max-w-sm bg-slate-800 p-6 rounded-lg border border-slate-700 space-y-6">
-              <div className={textAlignClass}>
-                  <label htmlFor="country-select" className="flex items-center gap-2 text-sm font-medium text-slate-300 mb-2"><CountryIcon className="w-5 h-5"/>{translations.selectCountryLabel}</label>
-                  <select 
-                    id="country-select"
-                    value={country}
-                    onChange={(e) => handleCountryChange(e.target.value)}
-                    className="w-full p-3 bg-slate-700 border border-slate-600 rounded-lg text-white focus:ring-2 focus:ring-cyan-500 focus:outline-none"
-                  >
-                    <option value="">{translations.selectCountryPlaceholder}</option>
-                    {COUNTRIES.map(c => <option key={c.code} value={c.name}>{c.name}</option>)}
-                  </select>
-              </div>
-
-              {/* Credit Section */}
-              <div className="text-center py-4 border-t border-slate-700">
-                <p className="text-slate-400 text-sm">
-                  Developed by Seif Elsayed
-                </p>
-                <div className="flex justify-center space-x-4 mt-2">
-                  <a 
-                    href="https://github.com/zSayf" 
-                    target="_blank" 
-                    rel="noopener noreferrer"
-                    className="text-slate-300 hover:text-cyan-400 transition-colors"
-                  >
-                    GitHub
-                  </a>
-                  <a 
-                    href="https://www.linkedin.com/in/seif-elsayed" 
-                    target="_blank" 
-                    rel="noopener noreferrer"
-                    className="text-slate-300 hover:text-cyan-400 transition-colors"
-                  >
-                    LinkedIn
-                  </a>
-                </div>
-              </div>
-              {/* End Credit Section */}
-
-              <div className={`transition-opacity duration-500 ${textAlignClass} ${country ? 'opacity-100' : 'opacity-50'}`}>
-                <label htmlFor="budget-slider" className="flex items-center gap-2 text-sm font-medium text-slate-300 mb-2"><MoneyIcon className="w-5 h-5"/>{translations.setBudgetLabel}</label>
-                <div className="text-2xl font-bold text-cyan-400 mb-3 text-center" aria-live="polite">
-                   {country ? new Intl.NumberFormat(isEgypt ? 'ar-EG' : 'en-US', { style: 'currency', currency: currency, maximumFractionDigits: 0 }).format(budget) : translations.selectCountryFirst}
-                </div>
-                <input
-                  id="budget-slider"
-                  type="range"
-                  min={budgetConfig?.min ?? 0}
-                  max={budgetConfig?.max ?? 1}
-                  step={budgetConfig?.step ?? 1}
-                  value={budget}
-                  onChange={(e) => setBudget(Number(e.target.value))}
-                  disabled={!country}
-                  className="w-full h-2 bg-slate-700 rounded-lg appearance-none cursor-pointer disabled:cursor-not-allowed [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:h-5 [&::-webkit-slider-thumb]:w-5 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-cyan-500"
-                  aria-label="Budget slider"
-                />
-              </div>
-              
-              <button 
-                onClick={handleStartChat}
-                disabled={!isButtonEnabled}
-                className={`w-full bg-cyan-600 hover:bg-cyan-700 disabled:bg-slate-600 disabled:cursor-not-allowed text-white font-bold py-3 px-4 rounded-lg transition-all duration-300 ${isButtonEnabled ? 'animate-button-glow' : ''}`}
-              >
-                {translations.startDiscovery}
-              </button>
-            </div>
-          </div>
-        );
+        return <WelcomeScreen
+                  country={country}
+                  currency={currency}
+                  budget={budget}
+                  budgetConfig={budgetConfig}
+                  isEgypt={isEgypt}
+                  onCountryChange={handleCountryChange}
+                  onBudgetChange={setBudget}
+                  onStart={handleStartChat}
+                  onRestoreSession={handleRestoreSession}
+               />;
     }
   };
 
   return (
-    <div className="min-h-screen bg-slate-900 text-slate-100 flex flex-col">
-      <style>{`
-        @keyframes button-glow {
-            0%, 100% { 
-                box-shadow: 0 0 5px rgba(56, 189, 248, 0.3),
-                            0 0 10px rgba(56, 189, 248, 0.2);
-            }
-            50% { 
-                box-shadow: 0 0 20px rgba(56, 189, 248, 0.7),
-                            0 0 30px rgba(56, 189, 248, 0.4);
-            }
-        }
-        .animate-button-glow {
-            animation: button-glow 2s infinite ease-in-out;
-        }
-        @keyframes fade-in-down {
-            0% {
-                opacity: 0;
-                transform: translate(-50%, -20px);
-            }
-            100% {
-                opacity: 1;
-                transform: translate(-50%, 0);
-            }
-        }
-        .animate-fade-in-down {
-            animation: fade-in-down 0.5s ease-out forwards;
-        }
-        @keyframes fadeInSlideUp {
-          from {
-            opacity: 0;
-            transform: translateY(15px);
-          }
-          to {
-            opacity: 1;
-            transform: translateY(0);
-          }
-        }
-        .animate-fadeInSlideUp {
-            animation: fadeInSlideUp 0.4s cubic-bezier(0.25, 0.46, 0.45, 0.94) forwards;
-        }
-        @keyframes message-enter {
-            0% {
-                opacity: 0;
-                transform: translateY(20px) scale(0.95);
-            }
-            100% {
-                opacity: 1;
-                transform: translateY(0) scale(1);
-            }
-        }
-        .animate-message-enter {
-            animation: message-enter 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275) forwards;
-        }
-        .message-bubble {
-            transition: all 0.2s ease-in-out;
-        }
-        .message-bubble:hover {
-            transform: translateY(-2px);
-            box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.25);
-        }
-        @keyframes typing-pulse {
-            0%, 60%, 100% {
-                transform: translateY(0) scale(1);
-                opacity: 0.4;
-            }
-            30% {
-                transform: translateY(-5px) scale(1.1);
-                opacity: 1;
-            }
-        }
-        .typing-dot {
-            width: 8px;
-            height: 8px;
-            background-color: #94a3b8;
-            border-radius: 50%;
-            animation: typing-pulse 1.8s infinite ease-in-out;
-            animation-fill-mode: both;
-            display: inline-block;
-        }
-        .typing-dot:nth-child(1) {
-            animation-delay: -0.32s;
-        }
-        .typing-dot:nth-child(2) {
-            animation-delay: -0.16s;
-        }
-        .typing-dot:nth-child(3) {
-            animation-delay: 0s;
-        }
-        @keyframes icon-glow {
-            0%, 100% {
-                filter: drop-shadow(0 0 2px rgba(56, 189, 248, 0.6));
-            }
-            50% {
-                filter: drop-shadow(0 0 8px rgba(56, 189, 248, 1));
-            }
-        }
-        .animate-icon-glow {
-            animation: icon-glow 2s infinite ease-in-out;
-        }
-        @keyframes pulse-glow {
-            0%, 100% {
-                filter: drop-shadow(0 0 3px rgba(56, 189, 248, 0.7));
-                transform: scale(1);
-            }
-            50% {
-                filter: drop-shadow(0 0 12px rgba(56, 189, 248, 1));
-                transform: scale(1.05);
-            }
-        }
-        .animate-pulse-glow {
-            animation: pulse-glow 2.5s infinite ease-in-out;
-        }
-        @keyframes button-pop {
-            0% {
-                transform: scale(0.8);
-                opacity: 0;
-            }
-            80% {
-                transform: scale(1.05);
-            }
-            100% {
-                transform: scale(1);
-                opacity: 1;
-            }
-        }
-        .animate-button-pop {
-            animation: button-pop 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275) forwards;
-        }
-        @keyframes skeleton-loading {
-            0% {
-                background-color: #334155;
-            }
-            50% {
-                background-color: #475569;
-            }
-            100% {
-                background-color: #334155;
-            }
-        }
-        .animate-skeleton {
-            animation: skeleton-loading 1.5s infinite ease-in-out;
-            border-radius: 0.5rem;
-        }
-      `}</style>
+    <div className={`min-h-screen bg-slate-900 text-slate-100 flex flex-col ${appState === 'chatting' ? 'chat-layout' : ''}`}>
       <Header
         onReset={handleReset}
         showReset={appState !== 'apiKeySetup' && appState !== 'modelSelect'}
         isEgypt={isEgypt}
         onChangeApiKey={handleChangeApiKey}
-        onChangeModel={apiKey ? handleChangeModel : undefined}
-        currentModel={selectedModel}
+        onChangeModel={isApiKeyValid && !loadingMessage ? handleChangeModel : undefined}
+        currentModel={modelActivity?.status === 'ready' ? modelActivity.model : chatRef.current?.getActiveModel() ?? selectedModel}
       />
       <ErrorNotification
         message={error}
+        isEgypt={isEgypt}
         onDismiss={handleDismissError}
         onRetry={retryAction.current ? handleRetry : undefined}
       />
-      <main ref={mainContentRef} className="flex-grow container mx-auto p-4 flex flex-col">
+      <main ref={mainContentRef} className="flex-grow min-h-0 container mx-auto p-4 flex flex-col">
         {renderContent()}
       </main>
     </div>

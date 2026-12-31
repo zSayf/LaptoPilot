@@ -1,3 +1,4 @@
+import { clearRequestCaches } from '../services/geminiService';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CompatibleModel } from '../types';
 import { getDefaultCompatibleModels, listCompatibleModels } from '../services/geminiService';
@@ -65,6 +66,7 @@ function ids(models: CompatibleModel[]): string[] {
 }
 
 beforeEach(() => {
+    clearRequestCaches();
     sdk.list = () => Promise.reject(new Error('UNCONFIGURED: the test did not stub models.list'));
 });
 
@@ -75,6 +77,7 @@ describe('listCompatibleModels filtering', () => {
             { name: 'models/text-embedding-004', ...GENERATE },
             { name: 'models/imagen-3.0-generate-001', ...GENERATE },
             { name: 'models/gemini-3.1-flash-image', ...GENERATE },
+            { name: 'models/gemini-nano-banana-2.1', ...GENERATE },
             { name: 'models/gemini-2.5-flash-preview-tts', ...GENERATE },
             { name: 'models/gemma-3-27b-it', ...GENERATE },
             { name: 'models/gemini-3.5-transcribe', ...GENERATE },

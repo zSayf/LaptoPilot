@@ -2,6 +2,7 @@
 import React, { useState } from 'react';
 import type { Laptop, GroundingSource, ChatMessage } from '../types';
 import { safeHttpUrl } from '../services/urlSafety';
+import { laptopIdentity } from '../services/laptopPresentation';
 import LaptopCard from './LaptopCard';
 import ComparisonTable from './ComparisonTable';
 import ChatInterface from './ChatInterface';
@@ -12,9 +13,11 @@ interface RecommendationsDisplayProps {
   sources: GroundingSource[];
   favorites: Laptop[];
   toggleFavorite: (laptop: Laptop) => void;
+  onRefresh: () => void;
   // Chat props for continuous conversation
   chatHistory: ChatMessage[];
   onSendMessage: (message: string) => void;
+  onCancel?: () => void;
   isLoading: boolean;
   loadingMessage?: string;
   direction?: 'ltr' | 'rtl';
@@ -26,8 +29,10 @@ const RecommendationsDisplay: React.FC<RecommendationsDisplayProps> = ({
     sources, 
     favorites, 
     toggleFavorite,
+    onRefresh,
     chatHistory,
     onSendMessage,
+    onCancel,
     isLoading,
     loadingMessage,
     direction,
@@ -46,7 +51,7 @@ const RecommendationsDisplay: React.FC<RecommendationsDisplayProps> = ({
       <div>
         <div className="flex flex-col md:flex-row justify-between items-center mb-6">
           <h2 className="text-3xl font-bold text-cyan-400 mb-4 md:mb-0">
-            {isEgypt ? `أفضل ${countLabel} ترشيحات لك` : `Your Top ${countLabel} Recommendations`}
+            {isEgypt ? `خيارات متاحة للمراجعة (${countLabel})` : `Available options to review (${countLabel})`}
           </h2>
           <div className="flex items-center gap-2" role="group" aria-label={isEgypt ? 'طريقة العرض' : 'View mode'}>
             <button
@@ -70,6 +75,19 @@ const RecommendationsDisplay: React.FC<RecommendationsDisplayProps> = ({
           </div>
         </div>
 
+        <div className="results-actions">
+          <button type="button" disabled={isLoading} onClick={onRefresh}>
+            {isEgypt ? 'تحديث السعر والتوفر' : 'Refresh prices and availability'}
+          </button>
+          <a href="#recommendation-chat" onClick={event => {
+            event.preventDefault();
+            const section = document.getElementById('recommendation-chat');
+            section?.scrollIntoView({ behavior: 'instant', block: 'start' });
+            section?.querySelector('textarea')?.focus({ preventScroll: true });
+          }}>{isEgypt ? 'ناقش الترشيحات' : 'Discuss these options'}</a>
+          {isLoading && <span role="status">{isEgypt ? 'جارٍ التحديث…' : 'Updating…'}</span>}
+        </div>
+
         {view === 'cards' ? (
           <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-6">
             {laptops.map((laptop) => (
@@ -77,9 +95,9 @@ const RecommendationsDisplay: React.FC<RecommendationsDisplayProps> = ({
                 // LaptopCard keeps an internal imageError flag, so index keys
                 // carried a failed image over to whichever laptop landed on
                 // that index after a refined search replaced the list.
-                key={`${laptop.modelName}-${laptop.retailer}`}
+                key={laptopIdentity(laptop)}
                 laptop={laptop}
-                isFavorite={favorites.some(fav => fav.modelName === laptop.modelName)}
+                isFavorite={favorites.some(fav => laptopIdentity(fav) === laptopIdentity(laptop))}
                 onToggleFavorite={toggleFavorite}
                 isEgypt={isEgypt}
               />
@@ -89,6 +107,14 @@ const RecommendationsDisplay: React.FC<RecommendationsDisplayProps> = ({
           <ComparisonTable laptops={laptops} isEgypt={isEgypt} />
         )}
         
+        <p className="mt-6 text-sm text-slate-400" role="note">
+          {isEgypt
+            ? 'الأسعار والتوفر ممكن يتغيروا. راجع تفاصيل المنتج في المتجر قبل الشراء.'
+            : 'Prices and availability can change. Check the product details at the retailer before buying.'}
+        </p>
+        {sources.length === 0 && <p className="mt-2 text-sm text-amber-400" role="status">
+          {isEgypt ? 'البحث لم يرجع مراجع للمصادر؛ الروابط المعروضة غير مؤكدة بمراجع البحث.' : 'Search returned no source references; listing links are not confirmed by search citations.'}
+        </p>}
         {sources.length > 0 && (
             <div className="mt-12 bg-slate-800 p-4 rounded-lg">
                 <h3 className="text-lg font-semibold text-slate-300 mb-3 flex items-center gap-2">
@@ -104,7 +130,7 @@ const RecommendationsDisplay: React.FC<RecommendationsDisplayProps> = ({
                         // so it is a stable identity for the list.
                         <li key={source.uri}>
                             {safe ? (
-                                <a href={safe} target="_blank" rel="noopener noreferrer nofollow" className="text-cyan-400 hover:underline">
+                                <a href={safe} target="_blank" rel="noopener noreferrer nofollow" className="text-cyan-400 hover:underline break-words">
                                     {label}
                                 </a>
                             ) : (
@@ -121,16 +147,18 @@ const RecommendationsDisplay: React.FC<RecommendationsDisplayProps> = ({
       </div>
       
       {/* Continuous Conversation Section */}
-      <div className="h-[70vh] min-h-[500px] flex flex-col">
-         <h3 className="text-xl font-bold text-slate-200 mb-4 text-center">{isEgypt ? 'عندك أسئلة تانية؟' : 'Have more questions?'}</h3>
-         <div className="flex-grow">
+      <div id="recommendation-chat" className="h-[75dvh] min-h-[500px] flex flex-col scroll-mt-32 md:scroll-mt-20">
+         <div className="flex-grow min-h-0">
             <ChatInterface
                 chatHistory={chatHistory}
                 onSendMessage={onSendMessage}
+                onCancel={onCancel}
                 isLoading={isLoading}
                 loadingMessage={loadingMessage}
                 direction={direction}
                 isEgypt={isEgypt}
+                suggestions={isEgypt ? ['قارن بين الأجهزة دي', 'أنهي واحد أنسب لاستخدامي؟', 'عايز أغيّر الميزانية']
+                  : ['Compare these laptops', 'Which best fits my needs?', 'Change my budget']}
             />
          </div>
       </div>

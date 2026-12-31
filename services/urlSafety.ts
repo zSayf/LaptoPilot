@@ -25,7 +25,8 @@ export function safeHttpUrl(raw: unknown): string | null {
         return null;
     }
 
-    return ALLOWED_PROTOCOLS.has(parsed.protocol) ? parsed.href : null;
+    return ALLOWED_PROTOCOLS.has(parsed.protocol) && !parsed.username && !parsed.password
+        ? parsed.href : null;
 }
 
 /** Convenience predicate for render sites. */

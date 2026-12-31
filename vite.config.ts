@@ -2,6 +2,7 @@ import path from 'path';
 import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
+import { productSearchPlugin } from './server/productSearchPlugin';
 
 export default defineConfig(({ mode }) => {
     const env = loadEnv(mode, '.', '');
@@ -24,7 +25,7 @@ export default defineConfig(({ mode }) => {
         // Electron dev flow, the app) to the whole LAN.
         host: '127.0.0.1',
       },
-      plugins: [react(), tailwindcss()],
+      plugins: [react(), tailwindcss(), productSearchPlugin()],
       // NOTE: GEMINI_API_KEY is deliberately NOT injected into the client
       // bundle. This is a bring-your-own-key app - the key lives in the user's
       // browser and is sent straight to Google, so baking it in here would

@@ -1,220 +1,188 @@
-
-import React, { useState, useRef, useEffect } from 'react';
+import React, { lazy, memo, Suspense, useEffect, useRef, useState } from 'react';
 import type { ChatMessage } from '../types';
-import { UserIcon, RobotIcon, SendIcon, PhotoIcon, CpuIcon } from './icons';
+import { cleanAssistantOpening } from '../services/chatCopy';
+import { SendIcon } from './icons';
 
-/**
- * Search affordance for the loading indicator. Kept local rather than in
- * icons.tsx, matching origin/main.
- */
-const SearchIcon = (props: React.SVGProps<SVGSVGElement>) => (
-    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" {...props}>
-        <path strokeLinecap="round" strokeLinejoin="round" d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z" />
-    </svg>
-);
-
-/**
- * Pick an icon that matches what the app is actually doing, so the loader says
- * something useful. Ported from origin/main; recognises both English and Arabic
- * status strings.
- */
-const getLoadingIcon = (message?: string): React.ReactNode => {
-    const m = (message ?? '').toLowerCase();
-    const iconClass = 'w-6 h-6 text-white animate-pulse-glow';
-    if (m.includes('search') || m.includes('بحث')) return <SearchIcon className={iconClass} />;
-    if (m.includes('analyz') || m.includes('تحليل')) return <CpuIcon className={iconClass} />;
-    if (m.includes('image') || m.includes('صور')) return <PhotoIcon className={iconClass} />;
-    return <RobotIcon className={iconClass} />;
-};
+const MessageContent = lazy(() => import('./MessageContent'));
 
 interface ChatInterfaceProps {
   chatHistory: ChatMessage[];
   onSendMessage: (message: string) => void;
+  onCancel?: () => void;
+  onRefresh?: () => void;
   isLoading: boolean;
   loadingMessage?: string;
   direction?: 'ltr' | 'rtl';
   isEgypt?: boolean;
+  suggestions?: string[];
 }
 
-interface MessageBubbleProps {
-  msg: ChatMessage;
-}
-
-const MessageBubble: React.FC<MessageBubbleProps> = ({ msg }) => {
-  const isModel = msg.role === 'model';
-
-  // `justify-start`/`justify-end` are logical, so they already mirror when the
-  // document flips to dir=rtl. Adding an isRtl branch here double-flipped the
-  // layout and put the model on the same side in both directions.
-  const alignmentClass = isModel ? 'justify-start' : 'justify-end';
-
-  const bubbleColorClass = isModel ? 'bg-slate-700/50' : 'bg-cyan-700';
-
-  // Tail of the bubble: the square corner is the bottom one nearest the avatar,
-  // which always sits at the inline start for the model and inline end for the
-  // user. Logical radii keep that true in both directions.
-  const bubbleTailClass = isModel ? 'rounded-es-none' : 'rounded-ee-none';
-
-  const bubbleContent = (
-    <div className={`max-w-md md:max-w-lg px-5 py-3 rounded-2xl ${bubbleColorClass} ${bubbleTailClass} message-bubble animate-message-enter`}>
-      <p className="text-slate-100 whitespace-pre-wrap text-start">{msg.text}</p>
+const MessageBubble = memo(function MessageBubble({ message, isEgypt }: { message: ChatMessage; isEgypt: boolean }) {
+  const assistant = message.role === 'model';
+  const text = assistant ? cleanAssistantOpening(message.text) : message.text;
+  const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
+  useEffect(() => {
+    if (copyStatus === 'idle') return;
+    const timer = setTimeout(() => setCopyStatus('idle'), 2500);
+    return () => clearTimeout(timer);
+  }, [copyStatus]);
+  return <article className={`chat-message ${assistant ? 'chat-message-assistant' : 'chat-message-user'}`}>
+    <p className="chat-message-author">{assistant ? 'LaptoPilot' : isEgypt ? 'أنت' : 'You'}</p>
+    <div className="chat-message-body" dir="auto">
+      {assistant ? <Suspense fallback={<p className="chat-plain-text">{text}</p>}>
+        <MessageContent text={text} />
+      </Suspense> : <p className="chat-plain-text">{text}</p>}
     </div>
-  );
+    {assistant && <div className="chat-message-actions">
+      <button type="button" className="chat-copy" onClick={async () => {
+        try { await navigator.clipboard.writeText(text); setCopyStatus('copied'); }
+        catch { setCopyStatus('failed'); }
+      }}>{isEgypt ? 'نسخ الرد' : 'Copy reply'}</button>
+      <span role="status">{copyStatus === 'copied' ? (isEgypt ? 'تم النسخ' : 'Copied')
+        : copyStatus === 'failed' ? (isEgypt ? 'تعذر النسخ؛ حدّد النص وانسخه' : 'Could not copy; select the text to copy') : ''}</span>
+    </div>}
+  </article>;
+});
 
-  const icon = isModel
-    ? (
-      <div className="w-10 h-10 rounded-full bg-cyan-500 flex-shrink-0 flex items-center justify-center">
-        <RobotIcon className="w-6 h-6 text-white" />
-      </div>
-    ) : (
-      <div className="w-10 h-10 rounded-full bg-slate-600 flex-shrink-0 flex items-center justify-center">
-        <UserIcon className="w-6 h-6 text-white" />
-      </div>
-    );
-
-  return (
-    <div className={`w-full flex ${alignmentClass} animate-fadeInSlideUp`}>
-      {/* The icon always precedes the model's bubble and follows the user's;
-          flex row direction mirrors that automatically under dir=rtl. */}
-      <div className="flex items-start gap-4">
-        {isModel ? <>{icon}{bubbleContent}</> : <>{bubbleContent}{icon}</>}
-      </div>
-    </div>
-  );
-}
-
-const ChatInterface: React.FC<ChatInterfaceProps> = ({ chatHistory, onSendMessage, isLoading, loadingMessage, direction = 'ltr', isEgypt = false }) => {
+export default function ChatInterface({ chatHistory, onSendMessage, onCancel, onRefresh, isLoading, loadingMessage, direction = 'ltr', isEgypt = false, suggestions }: ChatInterfaceProps) {
   const [input, setInput] = useState('');
+  const [showLatest, setShowLatest] = useState(false);
   const messagesRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const sawLoadingRef = useRef(false);
+  const followLatestRef = useRef(true);
+  const sendingRef = useRef(false);
 
-  // Scroll the transcript container itself instead of scrollIntoView on the end
-  // sentinel: scrollIntoView walks every scrollable ancestor, so a smooth
-  // scroll fired on each keystroke could drag the whole page.
-  useEffect(() => {
-    const el = messagesRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [chatHistory]);
+  const scrollToLatest = () => {
+    const transcript = messagesRef.current;
+    if (transcript) transcript.scrollTop = transcript.scrollHeight;
+    followLatestRef.current = true;
+    setShowLatest(false);
+  };
+
+  const downloadConversation = () => {
+    try {
+      const saved = sessionStorage.getItem('laptopilot.conversation.v1');
+      if (!saved) return;
+      const url = URL.createObjectURL(new Blob([saved], { type: 'application/json' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'laptopilot-conversation.json';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch { /* The live conversation remains available if downloads are blocked. */ }
+  };
 
   useEffect(() => {
-    if (textareaRef.current) {
-      textareaRef.current.style.height = 'auto';
-      textareaRef.current.style.height = `${textareaRef.current.scrollHeight}px`;
-    }
+    if (followLatestRef.current) scrollToLatest();
+    else setShowLatest(true);
+  }, [chatHistory, isLoading]);
+
+  useEffect(() => {
+    const content = messagesRef.current?.firstElementChild;
+    if (!content || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (followLatestRef.current) scrollToLatest();
+    });
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const textarea = textareaRef.current;
+    if (!textarea) return;
+    textarea.style.height = 'auto';
+    textarea.style.height = `${Math.min(textarea.scrollHeight, 176)}px`;
   }, [input]);
 
-  useEffect(() => {
-    // After the AI is done loading, focus the input field so the user can type
-    // immediately. Skipped on the very first idle pass: that is mount, not the
-    // end of a turn, and focusing there yanked focus (and the viewport) away
-    // from the freshly rendered recommendations.
-    if (isLoading) {
-      sawLoadingRef.current = true;
-      return;
-    }
-    if (sawLoadingRef.current && textareaRef.current) {
-      textareaRef.current.focus({ preventScroll: true });
-    }
-  }, [isLoading]);
-  
-  const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-      setInput(e.target.value);
-  }
-
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault();
-        handleSubmit();
-    }
-  }
-
-  const handleSubmit = (e?: React.FormEvent) => {
-    e?.preventDefault();
-    if (input.trim() && !isLoading) {
-      onSendMessage(input.trim());
+  const submit = (event?: React.FormEvent) => {
+    event?.preventDefault();
+    const message = input.trim();
+    if (!message || isLoading || sendingRef.current) return;
+    sendingRef.current = true;
+    followLatestRef.current = true;
+    setShowLatest(false);
+    try {
+      const pending = onSendMessage(message);
       setInput('');
+      void Promise.resolve(pending)
+        .catch(() => setInput(current => current || message))
+        .finally(() => { sendingRef.current = false; });
+    } catch {
+      sendingRef.current = false;
     }
   };
 
-  const isRtl = direction === 'rtl';
-
-  const placeholder = isEgypt ? "أجب عن الأسئلة أو أضف تفاصيل أخرى..." : "Answer the questions or add more details...";
-  const loadingPlaceholder = isEgypt ? "برجاء الانتظار..." : "Please wait...";
-  const inputLabel = isEgypt ? 'اكتب سؤالك هنا' : 'Chat input';
-  const sendLabel = isEgypt ? 'إرسال الرسالة' : 'Send message';
   const transcriptLabel = isEgypt ? 'المحادثة' : 'Chat transcript';
-
-  return (
-    <div lang={isEgypt ? 'ar-EG' : 'en'} className="flex flex-col h-full max-w-4xl mx-auto w-full bg-slate-800 rounded-lg shadow-xl overflow-hidden">
-      {/* role="log" announces each new turn instead of leaving the transcript
-          silent for screen reader users. aria-busy holds announcements back
-          while the model is still streaming its reply. */}
+  return <section className="chat-shell" dir={direction} lang={isEgypt ? 'ar-EG' : 'en'} aria-label={isEgypt ? 'مساعد اختيار اللابتوب' : 'Laptop advisor'}>
+    <header className="chat-heading">
+      <button type="button" className="chat-save" onClick={downloadConversation}>{isEgypt ? 'حفظ المحادثة' : 'Save conversation'}</button>
+      {onRefresh && <button type="button" className="chat-save" disabled={isLoading} onClick={onRefresh}>{isEgypt ? 'إعادة البحث' : 'Search again'}</button>}
+      <h2>{suggestions?.length ? (isEgypt ? 'ناقش الترشيحات' : 'Discuss your options') : (isEgypt ? 'نختار اللابتوب المناسب' : 'Find the right laptop')}</h2>
+      <p>{suggestions?.length ? (isEgypt ? 'اسأل عن الفرق أو عدّل احتياجاتك.' : 'Compare the details or adjust your needs.') : (isEgypt ? 'حسب استخدامك وميزانيتك.' : 'Based on your needs and budget.')}</p>
+    </header>
+    <div className="chat-transcript-wrap">
       <div
         ref={messagesRef}
-        className="flex-grow p-6 overflow-y-auto space-y-6"
+        className="chat-transcript"
         role="log"
         aria-live="polite"
         aria-relevant="additions"
         aria-busy={isLoading}
         aria-label={transcriptLabel}
+        onScroll={() => {
+          const transcript = messagesRef.current;
+          if (!transcript) return;
+          followLatestRef.current = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 96;
+          if (followLatestRef.current) setShowLatest(false);
+        }}
       >
-        {chatHistory.map((msg, index) => (
-          <div
-            key={`${msg.role}-${msg.functionCall?.name ?? 'text'}-${index}`}
-            // Delay grows with the transcript, so an appended message inherits a
-            // large delay and appears seconds after it arrives.
-            style={{ animationDelay: `${Math.min(index, 3) * 0.1}s` }}
-          >
-            <MessageBubble msg={msg} />
-          </div>
-        ))}
-
-        { isLoading && (
-            <div className="w-full flex justify-start animate-fadeInSlideUp">
-                <div className="flex items-start gap-4">
-                    <div className="w-10 h-10 rounded-full bg-cyan-500 flex-shrink-0 flex items-center justify-center">
-                        <>{getLoadingIcon(loadingMessage)}</>
-                    </div>
-                    <div className="flex items-center gap-3 max-w-md md:max-w-lg px-5 py-3 rounded-2xl bg-slate-700/50 rounded-es-none">
-                        {loadingMessage && <p className="text-slate-300 italic">{loadingMessage}</p>}
-                        <div className="flex items-center gap-1.5" aria-hidden="true">
-                            <span className="typing-dot"></span>
-                            <span className="typing-dot"></span>
-                            <span className="typing-dot"></span>
-                        </div>
-                    </div>
-                </div>
-            </div>
-        )}
+        <div className="chat-content">
+        {chatHistory.length ? chatHistory.map((message, index) =>
+          <MessageBubble key={`${message.role}-${index}`} message={message} isEgypt={isEgypt} />
+        ) : !isLoading && <p className="chat-empty">{isEgypt ? 'احكي عن استخدامك للابتوب، ونبدأ من هناك.' : 'Tell me what you need your laptop for.'}</p>}
+        {isLoading && <div className="chat-loading" role="status">
+          <span className="chat-loading-dot" aria-hidden="true" />
+          <p>{loadingMessage || (isEgypt ? 'جارٍ إعداد الرد…' : 'Preparing a reply…')}</p>
+        </div>}
+        </div>
       </div>
-      <div className="p-4 bg-slate-800 border-t border-slate-700">
-        {/* No flex-row-reverse: a flex row already lays out right-to-left once
-            the document is dir=rtl, so reversing it undid the mirroring. */}
-        <form onSubmit={handleSubmit} className="flex items-center gap-4">
-          <textarea
-            ref={textareaRef}
-            value={input}
-            onChange={handleInputChange}
-            onKeyDown={handleKeyDown}
-            placeholder={isLoading ? loadingPlaceholder : placeholder}
-            className="flex-grow p-3 bg-slate-700 border border-slate-600 rounded-lg text-white focus:ring-2 focus:ring-cyan-500 focus:border-cyan-500 focus:outline-none transition-all duration-200 resize-none max-h-40 text-start"
-            rows={1}
-            disabled={isLoading}
-            aria-label={inputLabel}
-          />
-          <button
-            type="submit"
-            disabled={isLoading}
-            aria-label={sendLabel}
-            className="bg-cyan-600 hover:bg-cyan-700 disabled:bg-slate-600 disabled:cursor-not-allowed text-white font-bold p-3 rounded-lg transition-all duration-200 ease-in-out transform hover:scale-105 active:scale-95 self-end animate-button-pop focus-visible:ring-2 focus-visible:ring-cyan-300 focus-visible:outline-none"
-          >
-            <SendIcon className={`w-6 h-6 ${isRtl ? '-scale-x-100' : ''}`} />
-          </button>
-        </form>
-      </div>
+      {showLatest && <button type="button" className="chat-jump" onClick={scrollToLatest}>
+        {isEgypt ? 'عرض آخر رسالة' : 'Show latest message'}
+      </button>}
     </div>
-  );
-};
-
-export default ChatInterface;
+    <form className="chat-composer" onSubmit={submit}>
+      {!!suggestions?.length && !input.trim() && !isLoading && <div className="chat-suggestions" aria-label={isEgypt ? 'أسئلة للمتابعة' : 'Follow-up questions'}>
+        {suggestions.map(suggestion => <button type="button" key={suggestion} onClick={() => {
+          setInput(suggestion);
+          textareaRef.current?.focus();
+        }}>{suggestion}</button>)}
+      </div>}
+      <div className="chat-input-row">
+        <textarea
+          ref={textareaRef}
+          value={input}
+          onChange={event => setInput(event.target.value)}
+          onKeyDown={event => {
+            if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              submit();
+            }
+          }}
+          placeholder={isEgypt ? 'اكتب رسالتك…' : 'Write a message…'}
+          aria-label={isEgypt ? 'اكتب سؤالك هنا' : 'Chat input'}
+          aria-describedby="chat-input-hint"
+          rows={1}
+          dir={input.trim() ? 'auto' : direction}
+        />
+        {isLoading && onCancel ? <button type="button" className="chat-send" onClick={() => { sendingRef.current = false; onCancel(); }} aria-label={isEgypt ? 'إيقاف الرد' : 'Stop response'}>
+          <svg viewBox="0 0 20 20" className="w-5 h-5" aria-hidden="true"><rect x="5" y="5" width="10" height="10" rx="2" fill="currentColor" /></svg>
+        </button> : <button type="submit" disabled={isLoading || !input.trim()} className="chat-send" aria-label={isEgypt ? 'إرسال الرسالة' : 'Send message'}>
+          <SendIcon className={`w-5 h-5 ${direction === 'rtl' ? '-scale-x-100' : ''}`} />
+        </button>}
+      </div>
+      <p id="chat-input-hint" className="chat-input-hint">
+        {isEgypt ? <><bdi>Enter</bdi> للإرسال · <bdi>Shift + Enter</bdi> لسطر جديد</> : 'Enter to send · Shift + Enter for a new line'}
+      </p>
+    </form>
+  </section>;
+}

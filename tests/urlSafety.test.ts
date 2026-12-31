@@ -9,6 +9,7 @@ import { displayHost, isSafeHttpUrl, safeHttpUrl } from '../services/urlSafety';
  */
 
 const REJECTED: Array<[string, string]> = [
+    ['userinfo in the URL', 'https://user:pw@retailer.test/p'],
     ['javascript: URL', 'javascript:alert(document.domain)'],
     ['uppercase JavaScript: URL', 'JAVASCRIPT:alert(1)'],
     ['padded javascript: URL', '   javascript:alert(1)   '],
@@ -40,7 +41,7 @@ const ACCEPTED: Array<[string, string, string]> = [
     ['explicit non-default port', 'https://retailer.test:8443/p', 'https://retailer.test:8443/p'],
     ['localhost', 'http://localhost:3005/p', 'http://localhost:3005/p'],
     ['punycode host', 'https://xn--80ak6aa92e.com/p', 'https://xn--80ak6aa92e.com/p'],
-    ['userinfo in the URL', 'https://user:pw@retailer.test/p', 'https://user:pw@retailer.test/p'],
+
     // Normalisation is the point of returning `parsed.href` rather than the input.
     ['padded input is trimmed', '  https://retailer.test/p  ', 'https://retailer.test/p'],
     ['uppercase scheme + host', 'HTTPS://Retailer.TEST/p', 'https://retailer.test/p'],
@@ -109,18 +110,18 @@ describe('displayHost', () => {
         expect(displayHost('https://www-shop.example.test/x')).toBe('www-shop.example.test');
     });
 
-    it('reports the real destination host when userinfo mimics a brand', () => {
+    it('rejects a userinfo URL that mimics a brand', () => {
         // "https://bestbuy.com@evil.test" navigates to evil.test; the label must
         // say so, otherwise the brand check is worthless.
-        expect(displayHost('https://bestbuy.com@evil.test/p')).toBe('evil.test');
+        expect(displayHost('https://bestbuy.com@evil.test/p')).toBeNull();
     });
 
     it('keeps sub-domains visible instead of hiding them behind the brand', () => {
         expect(displayHost('https://bestbuy.com.evil.test/p')).toBe('bestbuy.com.evil.test');
     });
 
-    it('omits credentials and port from the displayed host', () => {
-        expect(displayHost('https://user:pw@www.example.test:8443/p')).toBe('example.test');
+    it('rejects credential-bearing URLs instead of displaying them', () => {
+        expect(displayHost('https://user:pw@www.example.test:8443/p')).toBeNull();
     });
 
     it('returns null for anything safeHttpUrl rejects', () => {
